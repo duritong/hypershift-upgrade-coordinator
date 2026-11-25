@@ -12,8 +12,12 @@ This document details all configuration fields inside the `HostedClusterUpgrade`
 | **`intermediateReleaseImage`** | `string` | *Optional* | A single intermediate release image used for 2-minor EUS jumps (e.g. moving from `4.12` to `4.14` via `4.13`). |
 | **`pausedUntil`** | `string` | *Optional* | Pauses coordinator actions. Set to `"true"` for indefinite pausing, or an RFC3339 timestamp for a scheduled pause. Set to `"false"` or omit to resume active reconciliation. |
 | **`controlPlane.startAt`** | `string` | *Optional* | An RFC3339 timestamp specifying the earliest time the control plane upgrade may start. If omitted, the control plane upgrades immediately after preflight checks pass. |
+| **`controlPlane.imageContentSources`** | `array` | *Optional* | List of image mirror sources (`source` and `mirrors[]`) managing `HostedCluster.spec.imageContentSources`. `nil` (omitted) leaves the field unmanaged; an explicit empty list (`[]`) clears existing mirrors after locking workers. |
 | **`rolloutPolicy.maxParallelNodePools`** | `integer` | *Optional* | Maximum number of NodePools within the active group that can upgrade concurrently. Defaults to `1`. |
-| **`nodePoolGroups`** | `array` | *Optional* | Ordered list of NodePool rollout groups. Groups execute sequentially in list order. Each entry requires a `name` and an optional `startAt` timestamp. Unlabeled pools belong to group `"default"`, which is automatically appended last if not defined. |
+| **`nodePoolGroups`** | `array` | *Optional* | Ordered list of NodePool rollout groups. Groups execute sequentially in list order. Each entry requires a `name` and optional `startAt`, `config` (`[]LocalObjectReference`), and `tuningConfig` (`[]LocalObjectReference`). Unlabeled pools belong to group `"default"`, which is automatically appended last if not defined. Referenced ConfigMaps must exist and set `immutable: true`. |
+| **`nodePoolConfigs`** | `array` | *Optional* | Per-NodePool config overrides when pools in the same group require distinct configurations. Each entry requires `name` (matching a NodePool in the cluster) and optional `config` and `tuningConfig`. |
+
+Each `config` or `tuningConfig` list accepts at most 10 distinct ConfigMap references. A tuning ConfigMap contains exactly one `tuned.openshift.io/v1` `Tuned` or `performance.openshift.io/v2` `PerformanceProfile` document in `data.tuning`. Omitted lists remain unmanaged; explicit empty lists clear the managed field.
 
 ---
 
@@ -34,6 +38,11 @@ This document details all configuration fields inside the `HostedClusterUpgrade`
 | **`guestAssessment`** | `object` | Result of guest cluster health assessment: verdict state (`Ready`, `Converging`, `Unhealthy`, `Unavailable`, `AccessDenied`), reason, expected version, operator summaries, and active blockers. |
 | **`guestAssessment.virtualization`** | `object` | Dedicated summary of OpenShift Virtualization operator name and version (reported separately from in-tree ClusterOperators). |
 | **`workerAdmission`** | `object` | Record of worker admission authorization, binding the upgrade plan to target release identity and admission timestamp. |
+| **`completedPlanHash`** | `string` | SHA-256 digest of the certified upgrade plan (release image, IDMS, and per-NodePool configs + ConfigMap content digests). A plan change re-enters `PreflightChecks` even when `targetReleaseImage` is unchanged. |
+| **`protectedConfigMaps`** | `array` | Durable cleanup inventory for coordinator in-use finalizers (`upgrade.huc.0xshift.dev/in-use-<hash>`). Persisted before finalizers are attached and retained across plan changes until cleanup succeeds. |
+| **`nodePoolStatuses[].baselineRolloutConfig`** | `string` | Pre-actuation `hypershift.openshift.io/nodePoolCurrentRolloutConfig` snapshot recorded prior to `controlPlane.imageContentSources` mirror changes, requiring `nodePoolCurrentRolloutConfig` to advance alongside fresh HyperShift/CAPI completion evidence. Cleared on completion or mirror revert. |
+| **`nodePoolStatuses[].baselineMirrorHash`** | `string` | Canonical `HostedCluster.spec.imageContentSources` digest paired with `baselineRolloutConfig` prior to actuating an image mirror change. Cleared on completion or mirror revert. |
+| **`nodePoolStatuses[].configRollout`** | `boolean` | Tracks a pending or active `controlPlane.imageContentSources` mirror rollout or per-NodePool `config`/`tuningConfig` rollout (including pools waiting for their group or schedule). Cleared after verified completion. |
 
 ---
 

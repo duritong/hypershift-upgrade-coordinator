@@ -17,6 +17,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -59,6 +60,14 @@ type HostedClusterUpgradeSpec struct {
 	// +listType=atomic
 	NodePoolGroups []NodePoolGroupSpec `json:"nodePoolGroups,omitempty"`
 
+	// NodePoolConfigs defines optional per-NodePool config/tuningConfig overrides
+	// when pools within the same schedule group require distinct configurations.
+	// +optional
+	// +nullable
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=128
+	NodePoolConfigs []NodePoolConfigSpec `json:"nodePoolConfigs,omitempty"`
 	// RolloutPolicy defines global constraints on the upgrade execution.
 	// +optional
 	// +nullable
@@ -70,6 +79,32 @@ type ControlPlaneUpgradeSpec struct {
 	// If omitted or nil, the control plane upgrade starts immediately when the CR is reconciled and preflight checks pass.
 	// +optional
 	StartAt *metav1.Time `json:"startAt,omitempty"`
+
+	// ImageContentSources optionally manages HostedCluster.spec.imageContentSources.
+	// Nil leaves HostedCluster.spec.imageContentSources unmanaged; an empty slice ([]ImageContentSource{})
+	// clears existing imageContentSources after locking worker NodePools.
+	// +optional
+	// +nullable
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=255
+	ImageContentSources *[]ImageContentSource `json:"imageContentSources,omitempty"`
+}
+
+// ImageContentSource specifies image mirrors that can be used by cluster nodes to pull content.
+type ImageContentSource struct {
+	// Source is the repository that users refer to in image pull specifications.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=255
+	Source string `json:"source"`
+
+	// Mirrors are one or more repositories that may also contain the same images.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=255
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=255
+	Mirrors []string `json:"mirrors,omitempty"`
 }
 
 type NodePoolGroupSpec struct {
@@ -84,6 +119,46 @@ type NodePoolGroupSpec struct {
 	//   2. The control plane upgrade has been fully completed and verified.
 	// +optional
 	StartAt *metav1.Time `json:"startAt,omitempty"`
+
+	// Config optionally manages NodePool.spec.config for pools in this group
+	// unless overridden for a specific pool in spec.nodePoolConfigs.
+	// Referenced ConfigMaps must exist in the HostedCluster namespace and set immutable: true.
+	// +optional
+	// +nullable
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=10
+	Config *[]corev1.LocalObjectReference `json:"config,omitempty"`
+
+	// TuningConfig optionally manages NodePool.spec.tuningConfig for pools in this group
+	// unless overridden for a specific pool in spec.nodePoolConfigs.
+	// Referenced ConfigMaps must exist in the HostedCluster namespace and set immutable: true.
+	// +optional
+	// +nullable
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=10
+	TuningConfig *[]corev1.LocalObjectReference `json:"tuningConfig,omitempty"`
+}
+
+type NodePoolConfigSpec struct {
+	// Name is the exact metadata.name of a NodePool belonging to this HostedCluster.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name"`
+
+	// Config overrides the group-level Config for this specific NodePool when non-nil.
+	// +optional
+	// +nullable
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=10
+	Config *[]corev1.LocalObjectReference `json:"config,omitempty"`
+
+	// TuningConfig overrides the group-level TuningConfig for this specific NodePool when non-nil.
+	// +optional
+	// +nullable
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=10
+	TuningConfig *[]corev1.LocalObjectReference `json:"tuningConfig,omitempty"`
 }
 
 type RolloutPolicySpec struct {
@@ -169,6 +244,17 @@ type HostedClusterUpgradeStatus struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=128
 	NodeBlockersSummary string `json:"nodeBlockersSummary,omitempty"`
+	// CompletedPlanHash records the canonical SHA-256 plan digest certified at PhaseCompleted.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	CompletedPlanHash string `json:"completedPlanHash,omitempty"`
+
+	// ProtectedConfigMaps lists ConfigMap names in the HostedCluster namespace on which
+	// this coordinator may currently hold an in-use finalizer.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=4096
+	ProtectedConfigMaps []string `json:"protectedConfigMaps,omitempty"`
 }
 
 type UpgradePhase string
@@ -359,6 +445,21 @@ type NodePoolUpgradeStatus struct {
 	// +optional
 	// +kubebuilder:validation:MaxItems=32
 	Drains []NodeDrainStatus `json:"drains,omitempty"`
+	// BaselineRolloutConfig records hypershift.openshift.io/nodePoolCurrentRolloutConfig
+	// prior to actuating a rollout that must produce a new RolloutHashWithoutVersion.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	BaselineRolloutConfig string `json:"baselineRolloutConfig,omitempty"`
+
+	// BaselineMirrorHash records the canonical HostedCluster imageContentSources digest
+	// corresponding to BaselineRolloutConfig before a mirror change is actuated.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	BaselineMirrorHash string `json:"baselineMirrorHash,omitempty"`
+
+	// ConfigRollout tracks whether this pool is actively rolling out a configuration change.
+	// +optional
+	ConfigRollout bool `json:"configRollout,omitempty"`
 }
 
 type NodeStatusSummary struct {

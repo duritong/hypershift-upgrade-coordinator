@@ -16,6 +16,7 @@ The `HostedClusterUpgrade` Custom Resource Definition (CRD) completely simplifie
 *   **Declarative EUS (Extended Update Support) Multi-Minor Jumps:** Declare a 2-minor version upgrade path (e.g., `4.12` -> `4.14` via EUS intermediate `4.13`) in a single field. The coordinator takes care of the sequential hops while keeping NodePools safely locked on the old version until the control plane reaches the final version.
 *   **Group-Based Ordered Rollouts:** Group worker NodePools into sequential upgrade phases using labels (`upgrade.huc.0xshift.dev/group`), enforcing that critical infrastructure nodes upgrade and verify before general compute nodes are touched.
 *   **Pool Concurrency Limits:** Cap concurrent NodePool rollouts within the active group via `rolloutPolicy.maxParallelNodePools` (default one). This is a pool count, not a node disruption or capacity budget; per-pool rollout settings, replica counts, workload placement, and PDBs still matter.
+*   **Serialized Node Configuration & IDMS Rollouts:** Prevent multi-NodePool drain deadlocks (for example, a 3-node cluster split across 3 single-node AZ `NodePool`s draining all nodes at once when `MachineConfig`, `KubeletConfig`, `ContainerRuntimeConfig`, `PerformanceProfile`, `Tuned`, or `HostedCluster.spec.imageContentSources` changes). HUC enforces `immutable: true` ConfigMaps with write-ahead prune-protection finalizers, locks all `NodePool`s before cluster-wide mirror updates, verifies CPO ConfigMap rendering, and rolls out pools one by one under `maxParallelNodePools`—both during version upgrades and on unchanged releases (`samePayload`).
 *   **Granular Pause & Resume Support:** Features both coordinator-level pausing (via `pausedUntil`, which supports indefinite pausing with `"true"` or scheduled pausing with an RFC3339 timestamp) and object-level control using HyperShift's native `spec.pausedUntil` fields.
 *   **Fleet-Wide Management & Dynamic Namespace Discovery:** Operates as a cluster-scoped fleet controller on the management cluster, automatically managing upgrades across dynamically provisioned clusters and their control planes, with optional namespace filtering via `--hosted-cluster-namespace`.
 *   **Mandatory Scoped Guest Verification:** Fresh direct ClusterVersion, all-current-ClusterOperator, and OpenShift Virtualization evidence gates new actions and final completion, alongside management proofs. Scoped tokens are bootstrapped/rotated by an independent in-process controller. No check skips, exclusions or force/bypass flags are available; firing-alert querying remains deferred. See [Guest Cluster Observation](docs/guest-observation.md).
@@ -56,8 +57,7 @@ spec:
       startAt: "2026-08-15T05:00:00Z"
 ```
 
-Update the existing upgrade CR for the next valid forward release; deletion and
-recreation are not required. For normal NodePool bootstrap, omit `pausedUntil`:
+Update the existing upgrade CR for the next valid forward release—or keep `targetReleaseImage` at the running digest (`samePayload`) while updating `controlPlane.imageContentSources`, `nodePoolGroups[].config`/`tuningConfig`, or `nodePoolConfigs[]` to run a serialized configuration rollout; deletion and recreation are not required. For normal NodePool bootstrap, omit `pausedUntil`:
 unannotated `"true"` pauses are user-owned and never automatically cleared. The
 coordinator restores original pause values when releasing its locks, rather than
 always setting `"false"`. Do not manage worker-lock annotation desired values in Git.
@@ -119,6 +119,7 @@ Detailed designs, guides, and specifications can be found in the `docs/` folder:
 * **[North Star Vision](docs/vision.md):** Proactive SRE vision, core pillars (staggered scheduling, zero-trust verification, readiness dashboards), and operational context.
 * **[Architecture & Design Doc](docs/architecture.md):** Detailed explanation of the state machine scheduling gates, Extended Update Support (EUS) mechanics, group-based NodePool sequence unpausing, multi-namespace least-privilege security model, and pause/resume execution.
 * **[CRD Specification](docs/crd.md):** The Custom Resource schema (`HostedClusterUpgrade`), including spec configuration knobs and status telemetry fields.
+* **[Worker NodePool Assessment](docs/worker-assessment.md):** `Replace` vs `InPlace` completion criteria, CAPI revision parity, configuration/IDMS rollout baselines, and read-only drain telemetry.
 * **[Guest Cluster Observation](docs/guest-observation.md):** Scoped access lifecycle, token rotation, and health assessment gates for in-tree ClusterOperators.
 * **[OpenShift Virtualization Assessment](docs/virtualization-assessment.md):** Dedicated safety gates for OpenShift Virtualization health, version alignment, and live-migration readiness.
 * **[Monitoring & Alerting](docs/monitoring.md):** Specification of Prometheus alerts (`PrometheusRule` custom resources) and SRE Grafana dashboard layouts.

@@ -8,10 +8,10 @@ rules:
   - ""
   resources:
   - configmaps
-  - secrets
-  - services
   verbs:
   - get
+  - patch
+  - update
 - apiGroups:
   - ""
   resources:
@@ -20,6 +20,13 @@ rules:
   verbs:
   - get
   - list
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  - services
+  verbs:
+  - get
 - apiGroups:
   - cluster.x-k8s.io
   resources:

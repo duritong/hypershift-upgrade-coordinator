@@ -234,7 +234,7 @@ func init() {
 //+kubebuilder:rbac:groups=hypershift.openshift.io,resources=hostedcontrolplanes,verbs=get;list;watch
 //+kubebuilder:rbac:groups="",resources=pods;pods/log,verbs=get;list
 //+kubebuilder:rbac:groups="",resources=secrets,verbs=get
-//+kubebuilder:rbac:groups="",resources=configmaps,verbs=get
+//+kubebuilder:rbac:groups="",resources=configmaps,verbs=get;update;patch
 //+kubebuilder:rbac:groups=config.openshift.io,resources=imagedigestmirrorsets,verbs=get;list;watch
 //+kubebuilder:rbac:groups=operator.openshift.io,resources=imagecontentsourcepolicies,verbs=get;list;watch
 //+kubebuilder:rbac:groups=cluster.x-k8s.io,resources=machinedeployments;machinesets;machines,verbs=get;list;watch
@@ -288,6 +288,9 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 						return ctrl.Result{}, err
 					}
 				}
+			}
+			if err := r.cleanupAllConfigProtection(ctx, hcu); err != nil {
+				return ctrl.Result{}, err
 			}
 			controllerutil.RemoveFinalizer(hcu, workerLocksFinalizer)
 			if err := r.Update(ctx, hcu); err != nil {
@@ -431,7 +434,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 		}
 	}
 
-	if err := r.validateUpgradePlan(ctx, hcu); err != nil {
+	if err := r.validateUpgradePlan(ctx, hcu, uHC); err != nil {
 		markUpgradeBlocked(hcu)
 		hcu.Status.Message = fmt.Sprintf("Upgrade plan safety gate blocked: %v", err)
 		r.updateConditions(hcu)
@@ -472,12 +475,35 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 		// A changed plan must verify its new control plane before touching workers.
 		hcu.Status.Phase = upgradev1alpha1.PhasePreflightChecks
 	}
+	requestedImage, _, _ := unstructured.NestedString(uHC.Object, "spec", "release", "image")
+	expectedVerifyRelease := hcu.Status.ControlPlaneStatus.TargetReleaseImage
+	if expectedVerifyRelease == "" {
+		expectedVerifyRelease = requestedImage
+	}
+	_, rolloutHealthErr := r.checkControlPlaneRolloutHealth(uHC)
+	cpHopInFlight := isControlPlaneVersionRolloutActive(uHC, requestedImage) ||
+		(hcu.Status.Phase == upgradev1alpha1.PhaseVerifyingControlPlane && rolloutHealthErr == nil && r.verifyControlPlaneReleaseSettled(ctx, hcu, uHC, expectedVerifyRelease) != nil)
+	if (hcu.Status.Phase == upgradev1alpha1.PhaseUpgradingNodePools || (hcu.Status.Phase == upgradev1alpha1.PhaseVerifyingControlPlane && !cpHopInFlight)) && !hcImageContentSourcesMatch(uHC, hcu.Spec.ControlPlane.ImageContentSources) {
+		hcu.Status.Phase = upgradev1alpha1.PhasePreflightChecks
+		hcu.Status.Message = "Image mirror plan changed; verifying quiescence before changing the control plane."
+	}
 	if hcu.Status.Phase == upgradev1alpha1.PhaseCompleted {
 		completedImage := hcu.Status.ControlPlaneStatus.TargetReleaseImage
 		if completedImage == "" {
 			completedImage, _ = GetHostedClusterCurrentRelease(uHC)
 		}
-		if completedImage != hcu.Spec.TargetReleaseImage {
+		cmDigests, err := upgradev1alpha1.ComputePlanDigests(ctx, reader, hcu)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		currentPlanHash := upgradev1alpha1.ComputePlanHash(hcu.Spec, cmDigests)
+		planChanged := hcu.Status.CompletedPlanHash != "" && hcu.Status.CompletedPlanHash != currentPlanHash
+		unappliedConfigs, err := r.hasUnappliedNodePoolConfigs(ctx, hcu)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		unappliedPlan := !hcImageContentSourcesMatch(uHC, hcu.Spec.ControlPlane.ImageContentSources) || unappliedConfigs
+		if completedImage != hcu.Spec.TargetReleaseImage || planChanged || unappliedPlan {
 			access := hcu.Status.GuestAccess
 			var foreign []metav1.Condition
 			for _, c := range hcu.Status.Conditions {
@@ -485,8 +511,27 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 					foreign = append(foreign, c)
 				}
 			}
-			hcu.Status = upgradev1alpha1.HostedClusterUpgradeStatus{GuestAccess: access, Conditions: foreign}
+			hcu.Status = upgradev1alpha1.HostedClusterUpgradeStatus{
+				GuestAccess: access, Conditions: foreign,
+				ProtectedConfigMaps: hcu.Status.ProtectedConfigMaps,
+			}
 			_, hcu.Status.InitialVersion = GetHostedClusterCurrentRelease(uHC)
+		} else if hcu.Status.CompletedPlanHash == "" {
+			hcu.Status.CompletedPlanHash = currentPlanHash
+		}
+	}
+	if hcu.Status.Phase != upgradev1alpha1.PhaseCompleted {
+		if err := r.reconcileConfigProtection(ctx, hcu, false); err != nil {
+			markUpgradeBlocked(hcu)
+			hcu.Status.Message = fmt.Sprintf("ConfigMap protection blocked: %v", err)
+			r.updateConditions(hcu)
+			r.exposePhaseMetrics(ctx, hcu, uHC)
+			if !reflect.DeepEqual(originalStatus, &hcu.Status) {
+				if statusErr := r.persistUpgradeStatus(ctx, hcu); statusErr != nil {
+					return ctrl.Result{}, statusErr
+				}
+			}
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 		}
 	}
 	if hcu.Status.Phase == "" {
@@ -513,7 +558,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 	case upgradev1alpha1.PhasePreflightChecks:
 		baseline, _ := GetHostedClusterCurrentRelease(uHC)
 		requested, _, _ := unstructured.NestedString(uHC.Object, "spec", "release", "image")
-		inFlightTarget := samePayload(requested, hcu.Spec.TargetReleaseImage) && !samePayload(baseline, requested)
+		inFlightTarget := samePayload(requested, hcu.Spec.TargetReleaseImage) && isControlPlaneVersionRolloutActive(uHC, requested)
 
 		var isInstalling bool
 		var err error
@@ -538,7 +583,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 
 		// Adopt compatible already-target control planes without demanding a
 		// historical source baseline or relocking delegated worker rollouts.
-		if samePayload(requested, hcu.Spec.TargetReleaseImage) {
+		if samePayload(requested, hcu.Spec.TargetReleaseImage) && (hcImageContentSourcesMatch(uHC, hcu.Spec.ControlPlane.ImageContentSources) || inFlightTarget) {
 			if err := r.verifyControlPlane(ctx, hcu, uHC, hcu.Spec.TargetReleaseImage); err != nil {
 				hcu.Status.ControlPlaneStatus.TargetReleaseImage = hcu.Spec.TargetReleaseImage
 				hcu.Status.Phase = upgradev1alpha1.PhaseVerifyingControlPlane
@@ -590,7 +635,11 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 			if err := r.WorkerPrerequisite(ctx, hcu); err != nil {
 				return ctrl.Result{}, fmt.Errorf("worker prerequisite before locks: %w", err)
 			}
-			if _, err := r.guestGate(ctx, hcu, uHC, baseline, guest.Policy{Purpose: guest.SourceBaseline, NextRelease: guestRelease(next)}); err != nil {
+			baselinePolicy := guest.Policy{Purpose: guest.WorkerGuard}
+			if !samePayload(next, baseline) {
+				baselinePolicy = guest.Policy{Purpose: guest.SourceBaseline, NextRelease: guestRelease(next)}
+			}
+			if _, err := r.guestGate(ctx, hcu, uHC, baseline, baselinePolicy); err != nil {
 				hcu.Status.Message = err.Error()
 				break
 			}
@@ -612,8 +661,8 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 		}
 
 		if !isInstalling {
-			hcu.Status.Phase = upgradev1alpha1.PhasePendingSchedule
-			hcu.Status.Message = "HostedCluster installation complete. Checking upgrade schedules."
+			hcu.Status.Phase = upgradev1alpha1.PhasePreflightChecks
+			hcu.Status.Message = "HostedCluster installation complete. Running preflight checks."
 		}
 
 	case upgradev1alpha1.PhasePendingSchedule:
@@ -662,7 +711,8 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 			stepLabel = "Intermediate"
 		}
 		previousImage, _, _ := unstructured.NestedString(uHC.Object, "spec", "release", "image")
-		if samePayload(previousImage, nextReleaseImage) {
+		inFlightHop := samePayload(previousImage, nextReleaseImage) && (isControlPlaneVersionRolloutActive(uHC, previousImage) || r.verifyControlPlaneReleaseSettled(ctx, hcu, uHC, nextReleaseImage) != nil)
+		if samePayload(previousImage, nextReleaseImage) && (hcImageContentSourcesMatch(uHC, hcu.Spec.ControlPlane.ImageContentSources) || inFlightHop) {
 			if _, rolloutErr := r.checkControlPlaneRolloutHealth(uHC); rolloutErr != nil {
 				markUpgradeBlocked(hcu)
 				hcu.Status.Message = fmt.Sprintf("Control Plane Rollout Blocked: %v", rolloutErr)
@@ -713,7 +763,10 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 		if err := r.WorkerPrerequisite(ctx, hcu); err != nil {
 			return ctrl.Result{}, fmt.Errorf("worker prerequisite before CP change: %w", err)
 		}
-		cpPolicy := guest.Policy{Purpose: guest.BeforeControlPlaneRequest, NextRelease: guestRelease(nextReleaseImage)}
+		cpPolicy := guest.Policy{Purpose: guest.WorkerGuard}
+		if !samePayload(nextReleaseImage, baseline) {
+			cpPolicy = guest.Policy{Purpose: guest.BeforeControlPlaneRequest, NextRelease: guestRelease(nextReleaseImage)}
+		}
 		if _, err := r.guestGate(ctx, hcu, uHC, baseline, cpPolicy); err != nil {
 			hcu.Status.Message = err.Error()
 			break
@@ -728,6 +781,11 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 			hcu.Status.Message = err.Error()
 			break
 		}
+		if !hcImageContentSourcesMatch(uHC, hcu.Spec.ControlPlane.ImageContentSources) {
+			if err := r.recordMirrorRolloutBaselines(ctx, hcu, uHC); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		reqLogger.Info("Applying version change on HostedCluster spec", "step", stepLabel, "image", nextReleaseImage)
 		err = unstructured.SetNestedField(uHC.Object, nextReleaseImage, "spec", "release", "image")
 		if err != nil {
@@ -736,6 +794,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 			metricFailedTotal.WithLabelValues(hcu.Namespace, hcu.Name, currentVer, targetVer, "HostedClusterSpecUpdateFailed").Inc()
 			break
 		}
+		applyHCImageContentSources(uHC, hcu.Spec.ControlPlane.ImageContentSources)
 
 		err = r.Update(ctx, uHC)
 		if err != nil {
@@ -850,6 +909,9 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 		}
 
 	case upgradev1alpha1.PhaseCompleted:
+		if err := r.reconcileConfigProtection(ctx, hcu, true); err != nil {
+			return ctrl.Result{}, err
+		}
 		hcu.Status.Message = "All upgrade steps successfully verified and completed."
 		if hcu.Status.CompletionTime == nil {
 			now := metav1.NewTime(r.now())
@@ -993,6 +1055,7 @@ func restoreNodePoolLock(np *unstructured.Unstructured, hcu *upgradev1alpha1.Hos
 	delete(annotations, workerLockOriginal)
 	delete(annotations, workerLockGeneration)
 	delete(annotations, workerLockConfig)
+	delete(annotations, workerLockRolloutConfig)
 	np.SetAnnotations(annotations)
 	return true, nil
 }
@@ -1111,7 +1174,7 @@ func (r *HostedClusterUpgradeReconciler) exposePhaseMetrics(ctx context.Context,
 				}
 			}
 			metricNodePoolBlocked.WithLabelValues(hcu.Namespace, hcu.Name, np.GetName(), currentVer, targetVer).Set(blocked)
-			assessment, assessmentErr := r.assessWorker(ctx, &np, hcu.Name, hcu.Spec.TargetReleaseImage)
+			assessment, assessmentErr := r.assessWorkerForPlan(ctx, hcu, &np)
 			replicas, upgraded, readyNodes := assessment.total, assessment.updated, assessment.ready
 			total += replicas
 			updated += upgraded
@@ -1303,6 +1366,9 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 	}
 
 	reqLogger.Info("Retrieved associated NodePools", "totalCount", len(clusterNodePools))
+	if err := r.reconcileConfigProtection(ctx, hcu, false); err != nil {
+		return false, 0, err
+	}
 
 	if len(clusterNodePools) == 0 {
 		hcu.Status.DrainDiagnostics = nil
@@ -1316,7 +1382,9 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 		}
 		hcu.Status.NodePoolStatuses = nil
 		hcu.Status.AggregatedNodeStatus = upgradev1alpha1.NodeStatusSummary{}
-		// No node pools associated with this cluster. Transition directly to Completed!
+		if err := r.completeConfigurationPlan(ctx, hcu); err != nil {
+			return false, 0, err
+		}
 		hcu.Status.Phase = upgradev1alpha1.PhaseCompleted
 		hcu.Status.Message = "No NodePools associated with this HostedCluster. Upgrade complete."
 		return false, 0, nil
@@ -1337,9 +1405,10 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 		}
 	}
 
+	clearRevertedMirrorRolloutBaselines(hcu, uHC, clusterNodePools)
 	assessments := make(map[string]workerAssessment, len(clusterNodePools))
 	for _, np := range clusterNodePools {
-		a, err := r.assessWorker(ctx, &np, hcu.Name, targetReleaseImage)
+		a, err := r.assessWorkerForPlan(ctx, hcu, &np)
 		if err != nil {
 			return false, 0, err
 		}
@@ -1535,7 +1604,7 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 					oldWork[np.name] = !done
 				}
 			}
-			if !done && (started || externalWork[np.name] || (image == targetReleaseImage && !np.ownedLock)) {
+			if !done && (started || externalWork[np.name] || (image == targetReleaseImage && !np.ownedLock && !np.paused)) {
 				reserved[np.name] = true
 				activeUpgrades++
 			}
@@ -1594,8 +1663,11 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 
 			reqLogger.Info("Evaluating NodePool specs", "name", np.name, "group", grpName, "npVer", npVer, "targetVer", targetVer, "pausedUntil", np.pausedUntil)
 
-			// Completion requires the expected version and every desired node updated and ready.
-			isUpgraded := assessment.complete
+			desiredConfig, desiredTuningConfig := upgradev1alpha1.ResolveNodePoolDesiredConfig(hcu.Spec, grpName, np.name)
+			needsConfigUpdate := npConfigNeedsUpdate(&np.object, desiredConfig, desiredTuningConfig)
+
+			// Completion requires the expected version, desired config, and every desired node updated and ready.
+			isUpgraded := assessment.complete && !needsConfigUpdate
 
 			if np.pauseErr != nil {
 				pauseBlocked = true
@@ -1636,6 +1708,9 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 					}
 				}
 				startTime = nil
+				hcuStatuses[idx].ConfigRollout = false
+				hcuStatuses[idx].BaselineRolloutConfig = ""
+				hcuStatuses[idx].BaselineMirrorHash = ""
 				phase = "Completed"
 				reqLogger.Info("NodePool upgrade already complete", "name", np.name)
 			} else if np.paused {
@@ -1671,7 +1746,8 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 					}
 				} else {
 					// Schedule is open. Trigger Upgrade (subject to concurrency limits or existing in-flight upgrades)
-					isAlreadyUpgrading := reserved[np.name] && npSpecRelease == targetReleaseImage
+					isAlreadyUpgrading := reserved[np.name] && npSpecRelease == targetReleaseImage && (!needsConfigUpdate || (!hasOldWork && !hasExternalWork))
+					needsActuation := npSpecRelease != targetReleaseImage || np.ownedLock || needsConfigUpdate
 
 					if isAlreadyUpgrading || (!hasOldWork && !hasExternalWork && activeUpgrades < concurrency) {
 						phase = "Upgrading"
@@ -1679,7 +1755,7 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 
 						reqLogger.Info("Diagnostic compare values", "name", np.name, "npSpecRelease", npSpecRelease, "targetRelease", targetReleaseImage)
 
-						if npSpecRelease != targetReleaseImage || np.ownedLock {
+						if needsActuation {
 							target, err := r.guestGate(ctx, hcu, uHC, targetReleaseImage, guest.Policy{Purpose: guest.WorkerGuard})
 							if err != nil {
 								phase = "Blocked"
@@ -1687,14 +1763,51 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 								goto recordPoolStatus
 							}
 							r.admitWorkers(hcu, target)
-							actuated := npSpecRelease != targetReleaseImage || np.pausedUntil == "true"
+							actuated := npSpecRelease != targetReleaseImage || np.pausedUntil == "true" || needsConfigUpdate
 							reqLogger.Info("Triggering upgrade rollout on NodePool", "name", np.name, "targetImage", targetReleaseImage)
 							_ = unstructured.SetNestedField(np.object.Object, targetReleaseImage, "spec", "release", "image")
+							applyNodePoolDesiredConfig(&np.object, desiredConfig, desiredTuningConfig)
+							prevPoolStatus := hcuStatuses[idx]
+							if needsConfigUpdate {
+								hcuStatuses[idx].ConfigRollout = true
+							}
+							var preActuationSched *metav1.Time
+							if np.startAt != nil {
+								t := metav1.NewTime(*np.startAt)
+								preActuationSched = &t
+							}
+							var preActuationBlockers []string
+							if assessment.reason != "" {
+								preActuationBlockers = append(preActuationBlockers, assessment.reason)
+							}
+							hcuStatuses[idx] = upgradev1alpha1.NodePoolUpgradeStatus{
+								StartTime:             startTime,
+								Name:                  np.name,
+								Group:                 grpName,
+								TargetReleaseImage:    statusTarget,
+								ScheduledStart:        preActuationSched,
+								Phase:                 phase,
+								BaselineRolloutConfig: hcuStatuses[idx].BaselineRolloutConfig,
+								BaselineMirrorHash:    hcuStatuses[idx].BaselineMirrorHash,
+								ConfigRollout:         hcuStatuses[idx].ConfigRollout,
+								Nodes: upgradev1alpha1.NodeStatusSummary{
+									Total:   replicas,
+									Updated: updatedReplicas,
+									Ready:   readyReplicas,
+								},
+								Blockers: preActuationBlockers,
+							}
+							// Record proof requirements and Upgrading ownership before delegating
+							// a rollout so a lost post-write status update never strands or misclassifies it.
+							if err := r.persistUpgradeStatus(ctx, hcu); err != nil {
+								return false, 0, err
+							}
 							if _, err := restoreNodePoolLock(&np.object, hcu); err != nil {
 								return false, 0, err
 							}
 							err = r.Update(ctx, &np.object)
 							if err != nil {
+								hcuStatuses[idx] = prevPoolStatus
 								return false, 0, err
 							}
 							if actuated {
@@ -1729,12 +1842,15 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 			}
 
 			hcuStatuses[idx] = upgradev1alpha1.NodePoolUpgradeStatus{
-				StartTime:          startTime,
-				Name:               np.name,
-				Group:              grpName,
-				TargetReleaseImage: statusTarget,
-				ScheduledStart:     schedStart,
-				Phase:              phase,
+				StartTime:             startTime,
+				Name:                  np.name,
+				Group:                 grpName,
+				TargetReleaseImage:    statusTarget,
+				ScheduledStart:        schedStart,
+				Phase:                 phase,
+				BaselineRolloutConfig: hcuStatuses[idx].BaselineRolloutConfig,
+				BaselineMirrorHash:    hcuStatuses[idx].BaselineMirrorHash,
+				ConfigRollout:         hcuStatuses[idx].ConfigRollout,
 				Nodes: upgradev1alpha1.NodeStatusSummary{
 					Total:   replicas,
 					Updated: updatedReplicas,
@@ -1786,7 +1902,9 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 			hcu.Status.Message = "NodePools complete; " + err.Error()
 			return true, 10 * time.Second, nil
 		}
-		// All groups successfully verified and upgraded! Transition state machine to Completed.
+		if err := r.completeConfigurationPlan(ctx, hcu); err != nil {
+			return false, 0, err
+		}
 		hcu.Status.Phase = upgradev1alpha1.PhaseCompleted
 		hcu.Status.NodeBlockersSummary = "None"
 		hcu.Status.Message = "All worker NodePools successfully upgraded and verified on target version."

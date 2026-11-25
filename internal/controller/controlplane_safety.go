@@ -6,9 +6,13 @@ import (
 	"strings"
 
 	upgradev1alpha1 "github.com/duritong/hypershift-upgrade-coordinator/api/v1alpha1"
+	configv1 "github.com/openshift/api/config/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 )
 
 var gvkHCP = gvkHC.GroupVersion().WithKind("HostedControlPlane")
@@ -298,6 +302,37 @@ func (r *HostedClusterUpgradeReconciler) verifyControlPlane(ctx context.Context,
 	return err
 }
 
+func (r *HostedClusterUpgradeReconciler) verifyControlPlaneReleaseSettled(ctx context.Context, hcu *upgradev1alpha1.HostedClusterUpgrade, hc *unstructured.Unstructured, image string) error {
+	_, err := r.verifyControlPlaneProofWithOptions(ctx, hcu, hc, image, false)
+	return err
+}
+
+func isControlPlaneVersionRolloutActive(hc *unstructured.Unstructured, requested string) bool {
+	if hc == nil || requested == "" {
+		return false
+	}
+	baseline, _ := GetHostedClusterCurrentRelease(hc)
+	if !samePayload(baseline, requested) {
+		return true
+	}
+	version, err := upgradev1alpha1.ExtractVersion(requested)
+	if err != nil {
+		return false
+	}
+	if isPreControlPlaneVersionBackport(version) && lacksControlPlaneVersionStatus(hc) {
+		return false
+	}
+	latest := latestRelease(hc, "controlPlaneVersion")
+	completed, _ := latest["image"].(string)
+	if latest["state"] == "Completed" && latest["version"] == version && samePayload(completed, requested) {
+		return false
+	}
+	if latest["state"] == "Partial" && isControlPlaneVersionCNOBugTolerated(hc, version, requested) {
+		return false
+	}
+	return true
+}
+
 // A proof describes the exact objects used by management verification, not fresh
 // metadata sampled later. It stays local to one gate/action, never a reconciler.
 type managementProof struct {
@@ -306,6 +341,10 @@ type managementProof struct {
 }
 
 func (r *HostedClusterUpgradeReconciler) verifyControlPlaneProof(ctx context.Context, hcu *upgradev1alpha1.HostedClusterUpgrade, hc *unstructured.Unstructured, image string) (managementProof, error) {
+	return r.verifyControlPlaneProofWithOptions(ctx, hcu, hc, image, true)
+}
+
+func (r *HostedClusterUpgradeReconciler) verifyControlPlaneProofWithOptions(ctx context.Context, hcu *upgradev1alpha1.HostedClusterUpgrade, hc *unstructured.Unstructured, image string, checkMirrors bool) (managementProof, error) {
 	var proof managementProof
 	if hc.GetUID() == "" || hc.GetGeneration() < 1 {
 		return proof, fmt.Errorf("HostedCluster identity/generation unavailable")
@@ -383,5 +422,68 @@ func (r *HostedClusterUpgradeReconciler) verifyControlPlaneProof(ctx context.Con
 	if hcu.Status.ControlPlaneStatus.TotalComponents == 0 || hcu.Status.ControlPlaneStatus.UpgradedComponents != hcu.Status.ControlPlaneStatus.TotalComponents {
 		return proof, fmt.Errorf("waiting for fresh, ready control plane components at %s", version)
 	}
+	if checkMirrors {
+		if !hcImageContentSourcesMatch(hc, hcu.Spec.ControlPlane.ImageContentSources) {
+			// Only pre-mutation gates may verify the old control-plane baseline.
+			if hcu.Status.Phase != upgradev1alpha1.PhasePreflightChecks && hcu.Status.Phase != upgradev1alpha1.PhaseUpgradingControlPlane {
+				return proof, fmt.Errorf("HostedCluster imageContentSources do not match the upgrade plan")
+			}
+		} else if err := r.verifyCPOImageContentSourcesConfigMap(ctx, hcu); err != nil {
+			return proof, err
+		}
+	}
 	return managementProof{hcUID: hc.GetUID(), hcGeneration: hc.GetGeneration(), hcpUID: hcp.GetUID(), hcpGeneration: hcp.GetGeneration()}, nil
+}
+
+const imageContentSourcesIgnitionConfigMap = "ignition-config-40-image-content-source"
+
+func (r *HostedClusterUpgradeReconciler) verifyCPOImageContentSourcesConfigMap(ctx context.Context, hcu *upgradev1alpha1.HostedClusterUpgrade) error {
+	desired := hcu.Spec.ControlPlane.ImageContentSources
+	if desired == nil {
+		return nil
+	}
+	cpNamespace := WorkerControlPlaneNamespace(hcu.Namespace, hcu.Name)
+	cm := &corev1.ConfigMap{}
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	err := reader.Get(ctx, client.ObjectKey{Namespace: cpNamespace, Name: imageContentSourcesIgnitionConfigMap}, cm)
+	if len(*desired) == 0 {
+		if err == nil {
+			return fmt.Errorf("waiting for CPO to remove %s ConfigMap", imageContentSourcesIgnitionConfigMap)
+		}
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if apierrors.IsNotFound(err) {
+		return fmt.Errorf("waiting for CPO to materialize %s ConfigMap", imageContentSourcesIgnitionConfigMap)
+	}
+	if err != nil {
+		return err
+	}
+	if !cm.DeletionTimestamp.IsZero() || cm.Labels["hypershift.openshift.io/core-ignition-config"] != "true" {
+		return fmt.Errorf("%s is terminating or missing core-ignition-config label", imageContentSourcesIgnitionConfigMap)
+	}
+	var rendered configv1.ImageDigestMirrorSet
+	if err := yaml.UnmarshalStrict([]byte(cm.Data["config"]), &rendered); err != nil {
+		return fmt.Errorf("invalid rendered image digest mirrors: %w", err)
+	}
+	if rendered.APIVersion != "config.openshift.io/v1" || rendered.Kind != "ImageDigestMirrorSet" || len(rendered.Spec.ImageDigestMirrors) != len(*desired) {
+		return fmt.Errorf("waiting for CPO to render the desired image digest mirrors")
+	}
+	for i, source := range *desired {
+		actual := rendered.Spec.ImageDigestMirrors[i]
+		if actual.Source != source.Source || actual.MirrorSourcePolicy != "" || len(actual.Mirrors) != len(source.Mirrors) {
+			return fmt.Errorf("waiting for CPO to render image digest mirrors for %q", source.Source)
+		}
+		for j, mirror := range source.Mirrors {
+			if string(actual.Mirrors[j]) != mirror {
+				return fmt.Errorf("waiting for CPO to render image digest mirrors for %q", source.Source)
+			}
+		}
+	}
+	return nil
 }

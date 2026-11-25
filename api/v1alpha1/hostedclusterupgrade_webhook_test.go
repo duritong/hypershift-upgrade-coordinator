@@ -18,6 +18,8 @@ package v1alpha1
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +27,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -133,6 +136,54 @@ func TestWebhookLocalValidation(t *testing.T) {
 		{"invalid pause", func(s *HostedClusterUpgradeSpec) { value := "tomorrow"; s.PausedUntil = &value }, "pausedUntil"},
 		{"whitespace pause", func(s *HostedClusterUpgradeSpec) { value := " "; s.PausedUntil = &value }, "pausedUntil"},
 		{"invalid timestamp", func(s *HostedClusterUpgradeSpec) { value := "2026-02-30T00:00:00Z"; s.PausedUntil = &value }, "pausedUntil"},
+		{"empty group config ref", func(s *HostedClusterUpgradeSpec) {
+			s.NodePoolGroups = []NodePoolGroupSpec{{Name: "infra", Config: &[]corev1.LocalObjectReference{{Name: ""}}}}
+		}, "config"},
+		{"empty group tuning ref", func(s *HostedClusterUpgradeSpec) {
+			s.NodePoolGroups = []NodePoolGroupSpec{{Name: "infra", TuningConfig: &[]corev1.LocalObjectReference{{Name: ""}}}}
+		}, "tuningConfig"},
+		{"duplicate nodePoolConfigs", func(s *HostedClusterUpgradeSpec) {
+			s.NodePoolConfigs = []NodePoolConfigSpec{{Name: "pool-1"}, {Name: "pool-1"}}
+		}, "nodePoolConfigs"},
+		{"blank pool in nodePoolConfigs", func(s *HostedClusterUpgradeSpec) { s.NodePoolConfigs = []NodePoolConfigSpec{{Name: ""}} }, "nodePoolConfigs"},
+		{"empty pool config ref", func(s *HostedClusterUpgradeSpec) {
+			s.NodePoolConfigs = []NodePoolConfigSpec{{Name: "pool-1", Config: &[]corev1.LocalObjectReference{{Name: ""}}}}
+		}, "config"},
+		{"empty pool tuning ref", func(s *HostedClusterUpgradeSpec) {
+			s.NodePoolConfigs = []NodePoolConfigSpec{{Name: "pool-1", TuningConfig: &[]corev1.LocalObjectReference{{Name: ""}}}}
+		}, "tuningConfig"},
+		{"blank IDMS source", func(s *HostedClusterUpgradeSpec) {
+			s.ControlPlane.ImageContentSources = &[]ImageContentSource{{Source: ""}}
+		}, "imageContentSources"},
+		{"duplicate IDMS source", func(s *HostedClusterUpgradeSpec) {
+			s.ControlPlane.ImageContentSources = &[]ImageContentSource{{Source: "a"}, {Source: "a"}}
+		}, "imageContentSources"},
+		{"blank IDMS mirror", func(s *HostedClusterUpgradeSpec) {
+			s.ControlPlane.ImageContentSources = &[]ImageContentSource{{Source: "a", Mirrors: []string{""}}}
+		}, "imageContentSources"},
+		{"duplicate IDMS mirror", func(s *HostedClusterUpgradeSpec) {
+			s.ControlPlane.ImageContentSources = &[]ImageContentSource{{Source: "a", Mirrors: []string{"m1", "m1"}}}
+		}, "mirrors"},
+		{"over limit nodePoolConfigs", func(s *HostedClusterUpgradeSpec) {
+			s.NodePoolConfigs = make([]NodePoolConfigSpec, 129)
+			for i := range s.NodePoolConfigs {
+				s.NodePoolConfigs[i] = NodePoolConfigSpec{Name: fmt.Sprintf("pool-%d", i)}
+			}
+		}, "nodePoolConfigs"},
+		{"over limit imageContentSources", func(s *HostedClusterUpgradeSpec) {
+			ics := make([]ImageContentSource, 256)
+			for i := range ics {
+				ics[i] = ImageContentSource{Source: fmt.Sprintf("src-%d", i)}
+			}
+			s.ControlPlane.ImageContentSources = &ics
+		}, "imageContentSources"},
+		{"over limit IDMS mirrors", func(s *HostedClusterUpgradeSpec) {
+			mirrors := make([]string, 256)
+			for i := range mirrors {
+				mirrors[i] = fmt.Sprintf("mirror-%d", i)
+			}
+			s.ControlPlane.ImageContentSources = &[]ImageContentSource{{Source: "a", Mirrors: mirrors}}
+		}, "mirrors"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, withClient := range []bool{false, true} {
@@ -211,6 +262,144 @@ func TestAdmissionUsesReportedVersionForProgression(t *testing.T) {
 		Spec: HostedClusterUpgradeSpec{TargetReleaseImage: "quay.io/ocp:4.22.0-x86_64@sha256:" + strings.Repeat("b", 64)}}
 	if _, err := v.ValidateCreate(context.Background(), hcu); err == nil || !strings.Contains(err.Error(), "multi-minor") {
 		t.Fatalf("reported current version did not gate progression: %v", err)
+	}
+}
+
+type failingTestClient struct {
+	client.Client
+	calls int
+}
+
+func (c *failingTestClient) Get(_ context.Context, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+	c.calls++
+	return errors.New("cached client should not be consulted when APIReader is set")
+}
+
+func (c *failingTestClient) List(_ context.Context, _ client.ObjectList, _ ...client.ListOption) error {
+	c.calls++
+	return errors.New("cached client should not be consulted when APIReader is set")
+}
+
+func TestWebhookAPIReaderPreferredOverClient(t *testing.T) {
+	ctx := context.Background()
+	const ns = "clusters"
+	const cluster = "cluster-1"
+	curImg := "quay.io/ocp:4.20.0-x86_64@sha256:" + strings.Repeat("a", 64)
+	tgtImg := "quay.io/ocp:4.21.0-x86_64@sha256:" + strings.Repeat("b", 64)
+
+	hc := createMockHostedCluster(cluster, ns, curImg)
+	np := createMockNodePool("workers-a", ns, cluster, curImg)
+	cm := makeImmutableCM("cm-kc", ns, "uid-1", "config", "apiVersion: machineconfiguration.openshift.io/v1\nkind: KubeletConfig\nmetadata:\n  name: kc\n")
+
+	badClient := &failingTestClient{}
+	apiReader := &fakeConfigReader{
+		hc:    hc,
+		pools: []unstructured.Unstructured{*np},
+		cms:   map[string]*corev1.ConfigMap{ns + "/cm-kc": cm},
+	}
+	v := &HostedClusterUpgradeCustomValidator{
+		Client:    badClient,
+		APIReader: apiReader,
+	}
+
+	t1 := metav1.NewTime(time.Date(2026, 6, 1, 1, 0, 0, 0, time.UTC))
+	t2 := metav1.NewTime(time.Date(2026, 6, 1, 2, 0, 0, 0, time.UTC))
+	hcu := &HostedClusterUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: cluster, Namespace: ns},
+		Spec: HostedClusterUpgradeSpec{
+			TargetReleaseImage: tgtImg,
+			NodePoolGroups: []NodePoolGroupSpec{{
+				Name:    "infra",
+				StartAt: &t1,
+				Config:  &[]corev1.LocalObjectReference{{Name: "cm-kc"}},
+			}},
+			NodePoolConfigs: []NodePoolConfigSpec{{
+				Name:   "workers-a",
+				Config: &[]corev1.LocalObjectReference{{Name: "cm-kc"}},
+			}},
+		},
+	}
+
+	if _, err := v.ValidateCreate(ctx, hcu); err != nil {
+		t.Fatalf("ValidateCreate failed using APIReader: %v", err)
+	}
+	if badClient.calls != 0 || apiReader.getCalls == 0 || apiReader.cmCalls == 0 {
+		t.Fatalf("expected APIReader exclusively (clientCalls=%d, getCalls=%d, cmCalls=%d)", badClient.calls, apiReader.getCalls, apiReader.cmCalls)
+	}
+
+	updated := hcu.DeepCopy()
+	updated.Spec.NodePoolGroups[0].StartAt = &t2
+	prevCMCalls := apiReader.cmCalls
+	if _, err := v.ValidateUpdate(ctx, hcu, updated); err != nil {
+		t.Fatalf("schedule-only ValidateUpdate failed using APIReader: %v", err)
+	}
+	if badClient.calls != 0 {
+		t.Fatalf("ValidateUpdate consulted Client instead of APIReader (calls=%d)", badClient.calls)
+	}
+	if apiReader.cmCalls != prevCMCalls {
+		t.Fatalf("schedule-only ValidateUpdate unexpectedly re-read ConfigMaps (before=%d, after=%d)", prevCMCalls, apiReader.cmCalls)
+	}
+}
+
+func TestWebhookScheduleOnlyUpdateAllowsTerminatingConfigMap(t *testing.T) {
+	ctx := context.Background()
+	const ns = "clusters"
+	const cluster = "cluster-term"
+	curImg := "quay.io/ocp:4.20.0-x86_64@sha256:" + strings.Repeat("a", 64)
+	tgtImg := "quay.io/ocp:4.21.0-x86_64@sha256:" + strings.Repeat("b", 64)
+
+	hc := createMockHostedCluster(cluster, ns, curImg)
+	np := createMockNodePool("workers-a", ns, cluster, curImg)
+	now := metav1.Now()
+	cm := makeImmutableCM("cm-active", ns, "uid-active", "config", "apiVersion: machineconfiguration.openshift.io/v1\nkind: KubeletConfig\nmetadata:\n  name: kc\n")
+	cm.DeletionTimestamp = &now
+
+	reader := &fakeConfigReader{
+		hc:    hc,
+		pools: []unstructured.Unstructured{*np},
+		cms:   map[string]*corev1.ConfigMap{ns + "/cm-active": cm},
+	}
+	v := &HostedClusterUpgradeCustomValidator{APIReader: reader}
+
+	t1 := metav1.NewTime(time.Date(2026, 6, 1, 1, 0, 0, 0, time.UTC))
+	t2 := metav1.NewTime(time.Date(2026, 6, 1, 3, 0, 0, 0, time.UTC))
+	oldObj := &HostedClusterUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: cluster, Namespace: ns},
+		Spec: HostedClusterUpgradeSpec{
+			TargetReleaseImage: tgtImg,
+			NodePoolGroups: []NodePoolGroupSpec{{
+				Name:    "infra",
+				StartAt: &t1,
+				Config:  &[]corev1.LocalObjectReference{{Name: "cm-active"}},
+			}},
+		},
+	}
+
+	if _, err := v.ValidateCreate(ctx, oldObj); err == nil || !strings.Contains(err.Error(), "is terminating") {
+		t.Fatalf("ValidateCreate should reject terminating ConfigMap, got: %v", err)
+	}
+
+	// Schedule, pause, and concurrency-only updates must succeed despite terminating active ConfigMap.
+	schedUpdated := oldObj.DeepCopy()
+	schedUpdated.Spec.NodePoolGroups[0].StartAt = &t2
+	schedUpdated.Spec.ControlPlane.StartAt = &t1
+	paused := "true"
+	schedUpdated.Spec.PausedUntil = &paused
+	schedUpdated.Spec.RolloutPolicy = &RolloutPolicySpec{MaxParallelNodePools: 3}
+	if _, err := v.ValidateUpdate(ctx, oldObj, schedUpdated); err != nil {
+		t.Fatalf("schedule/pause/policy-only update failed while active ConfigMap has DeletionTimestamp: %v", err)
+	}
+
+	// Modifying group name, group config, nodePoolConfigs, IDMS, or release image must re-run validateUpgradeSpec and reject.
+	renamedGroup := oldObj.DeepCopy()
+	renamedGroup.Spec.NodePoolGroups[0].Name = "compute"
+	if _, err := v.ValidateUpdate(ctx, oldObj, renamedGroup); err == nil || !strings.Contains(err.Error(), "is terminating") {
+		t.Fatalf("group rename should trigger full spec validation and fail on terminating ConfigMap, got: %v", err)
+	}
+	poolOverride := oldObj.DeepCopy()
+	poolOverride.Spec.NodePoolConfigs = []NodePoolConfigSpec{{Name: "workers-a", Config: &[]corev1.LocalObjectReference{{Name: "cm-active"}}}}
+	if _, err := v.ValidateUpdate(ctx, oldObj, poolOverride); err == nil || !strings.Contains(err.Error(), "is terminating") {
+		t.Fatalf("nodePoolConfigs update should trigger full spec validation and fail on terminating ConfigMap, got: %v", err)
 	}
 }
 
@@ -587,6 +776,192 @@ var _ = Describe("HostedClusterUpgrade Webhook validations", func() {
 			Expect(err).NotTo(HaveOccurred())
 			defer func() { _ = k8sClient.Delete(context.Background(), hcu) }()
 		})
+
+		It("should validate cluster-backed ConfigMaps and allow schedule-only startAt updates when active ConfigMap is terminating", func() {
+			ctx := context.Background()
+			clusterName := "cm-admission-cluster"
+			curImg := "quay.io/ocp:4.20.44-x86_64@sha256:" + strings.Repeat("a", 64)
+			tgtImg := "quay.io/ocp:4.21.0-x86_64@sha256:" + strings.Repeat("b", 64)
+
+			hc := createMockHostedCluster(clusterName, nsName, curImg)
+			Expect(k8sClient.Create(ctx, hc)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, hc) }()
+
+			// 1. Missing ConfigMap -> rejected
+			hcuMissing := &HostedClusterUpgrade{
+				ObjectMeta: metav1.ObjectMeta{Namespace: nsName, Name: clusterName},
+				Spec: HostedClusterUpgradeSpec{
+					TargetReleaseImage: tgtImg,
+					NodePoolGroups: []NodePoolGroupSpec{{
+						Name:   "infra",
+						Config: &[]corev1.LocalObjectReference{{Name: "cm-does-not-exist"}},
+					}},
+				},
+			}
+			err := k8sClient.Create(ctx, hcuMissing)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("not found"))
+
+			// 2. Mutable ConfigMap -> rejected
+			cmMutable := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Namespace: nsName, Name: "cm-mutable"},
+				Data: map[string]string{
+					"config": "apiVersion: machineconfiguration.openshift.io/v1\nkind: KubeletConfig\nmetadata:\n  name: kc\n",
+				},
+			}
+			Expect(k8sClient.Create(ctx, cmMutable)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, cmMutable) }()
+
+			hcuMutable := hcuMissing.DeepCopy()
+			hcuMutable.Spec.NodePoolGroups[0].Config = &[]corev1.LocalObjectReference{{Name: "cm-mutable"}}
+			err = k8sClient.Create(ctx, hcuMutable)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("immutable: true"))
+
+			// 3. Invalid ConfigMap payload -> rejected
+			immutable := true
+			cmInvalid := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Namespace: nsName, Name: "cm-invalid"},
+				Immutable:  &immutable,
+				Data: map[string]string{
+					"config": "apiVersion: config.openshift.io/v1\nkind: ImageTagMirrorSet\nmetadata:\n  name: bad-itms\n",
+				},
+			}
+			Expect(k8sClient.Create(ctx, cmInvalid)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, cmInvalid) }()
+
+			hcuInvalid := hcuMissing.DeepCopy()
+			hcuInvalid.Spec.NodePoolGroups[0].Config = &[]corev1.LocalObjectReference{{Name: "cm-invalid"}}
+			err = k8sClient.Create(ctx, hcuInvalid)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("ImageTagMirrorSet"))
+
+			// 4. Valid immutable ConfigMap (with finalizer so we can mark it terminating) -> accepted
+			cmValid := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:  nsName,
+					Name:       "cm-valid-active",
+					Finalizers: []string{"upgrade.huc.0xshift.dev/in-use-test"},
+				},
+				Immutable: &immutable,
+				Data: map[string]string{
+					"config": "apiVersion: machineconfiguration.openshift.io/v1\nkind: KubeletConfig\nmetadata:\n  name: kc\n",
+				},
+			}
+			Expect(k8sClient.Create(ctx, cmValid)).To(Succeed())
+			defer func() {
+				var latest corev1.ConfigMap
+				if k8sClient.Get(ctx, client.ObjectKeyFromObject(cmValid), &latest) == nil && len(latest.Finalizers) > 0 {
+					latest.Finalizers = nil
+					_ = k8sClient.Update(ctx, &latest)
+				}
+				_ = k8sClient.Delete(ctx, cmValid)
+			}()
+
+			cmExtra := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Namespace: nsName, Name: "cm-valid-extra"},
+				Immutable:  &immutable,
+				Data: map[string]string{
+					"config": "apiVersion: machineconfiguration.openshift.io/v1\nkind: MachineConfig\nmetadata:\n  name: 99-worker-mc\n",
+				},
+			}
+			Expect(k8sClient.Create(ctx, cmExtra)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, cmExtra) }()
+
+			tStart := metav1.NewTime(time.Date(2026, 7, 1, 1, 0, 0, 0, time.UTC))
+			tLater := metav1.NewTime(time.Date(2026, 7, 1, 2, 0, 0, 0, time.UTC))
+			hcu := &HostedClusterUpgrade{
+				ObjectMeta: metav1.ObjectMeta{Namespace: nsName, Name: clusterName},
+				Spec: HostedClusterUpgradeSpec{
+					TargetReleaseImage: tgtImg,
+					NodePoolGroups: []NodePoolGroupSpec{{
+						Name:    "infra",
+						StartAt: &tStart,
+						Config:  &[]corev1.LocalObjectReference{{Name: "cm-valid-active"}},
+					}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, hcu)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, hcu) }()
+
+			// Mark active ConfigMap for deletion while retained by finalizer.
+			Expect(k8sClient.Delete(ctx, cmValid)).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cmValid), cmValid)).To(Succeed())
+			Expect(cmValid.DeletionTimestamp.IsZero()).To(BeFalse())
+
+			// Schedule-only startAt update MUST succeed while active ConfigMap has DeletionTimestamp set.
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(hcu), hcu)).To(Succeed())
+			hcu.Spec.NodePoolGroups[0].StartAt = &tLater
+			Expect(k8sClient.Update(ctx, hcu)).To(Succeed())
+
+			// Config-modifying update referencing the terminating ConfigMap MUST be rejected.
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(hcu), hcu)).To(Succeed())
+			hcu.Spec.NodePoolGroups[0].Config = &[]corev1.LocalObjectReference{
+				{Name: "cm-valid-active"},
+				{Name: "cm-valid-extra"},
+			}
+			err = k8sClient.Update(ctx, hcu)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("is terminating"))
+		})
+
+		It("should validate spec.nodePoolConfigs membership against target HostedCluster NodePools", func() {
+			ctx := context.Background()
+			clusterName := "np-membership-cluster"
+			curImg := "quay.io/ocp:4.20.44-x86_64@sha256:" + strings.Repeat("a", 64)
+			tgtImg := "quay.io/ocp:4.21.0-x86_64@sha256:" + strings.Repeat("b", 64)
+
+			hc := createMockHostedCluster(clusterName, nsName, curImg)
+			Expect(k8sClient.Create(ctx, hc)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, hc) }()
+
+			npOwned := createMockNodePool("np-owned", nsName, clusterName, curImg)
+			Expect(k8sClient.Create(ctx, npOwned)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, npOwned) }()
+
+			npForeign := createMockNodePool("np-foreign", nsName, "other-cluster", curImg)
+			Expect(k8sClient.Create(ctx, npForeign)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, npForeign) }()
+
+			immutable := true
+			cmPool := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Namespace: nsName, Name: "cm-pool-override"},
+				Immutable:  &immutable,
+				Data: map[string]string{
+					"config": "apiVersion: machineconfiguration.openshift.io/v1\nkind: KubeletConfig\nmetadata:\n  name: kc\n",
+				},
+			}
+			Expect(k8sClient.Create(ctx, cmPool)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, cmPool) }()
+
+			// Non-existent pool -> rejected
+			hcuBad := &HostedClusterUpgrade{
+				ObjectMeta: metav1.ObjectMeta{Namespace: nsName, Name: clusterName},
+				Spec: HostedClusterUpgradeSpec{
+					TargetReleaseImage: tgtImg,
+					NodePoolConfigs: []NodePoolConfigSpec{{
+						Name:   "np-missing",
+						Config: &[]corev1.LocalObjectReference{{Name: "cm-pool-override"}},
+					}},
+				},
+			}
+			err := k8sClient.Create(ctx, hcuBad)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("does not exist for cluster"))
+
+			// Pool belonging to a different HostedCluster -> rejected
+			hcuForeign := hcuBad.DeepCopy()
+			hcuForeign.Spec.NodePoolConfigs[0].Name = "np-foreign"
+			err = k8sClient.Create(ctx, hcuForeign)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("does not exist for cluster"))
+
+			// Pool belonging to target HostedCluster -> accepted
+			hcuValid := hcuBad.DeepCopy()
+			hcuValid.Spec.NodePoolConfigs[0].Name = "np-owned"
+			Expect(k8sClient.Create(ctx, hcuValid)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, hcuValid) }()
+		})
 	})
 })
 
@@ -619,4 +994,29 @@ func createMockHostedCluster(name, namespace, releaseImage string) *unstructured
 	_ = unstructured.SetNestedSlice(hc.Object, services, "spec", "services")
 
 	return hc
+}
+
+func createMockNodePool(name, namespace, clusterName, releaseImage string) *unstructured.Unstructured {
+	np := &unstructured.Unstructured{}
+	np.SetGroupVersionKind(schema.GroupVersionKind{
+		Group:   "hypershift.openshift.io",
+		Version: "v1beta1",
+		Kind:    "NodePool",
+	})
+	np.SetName(name)
+	np.SetNamespace(namespace)
+
+	_ = unstructured.SetNestedField(np.Object, clusterName, "spec", "clusterName")
+	_ = unstructured.SetNestedField(np.Object, releaseImage, "spec", "release", "image")
+	_ = unstructured.SetNestedField(np.Object, int64(1), "spec", "replicas")
+	_ = unstructured.SetNestedMap(np.Object, map[string]interface{}{"autoRepair": false, "upgradeType": "Replace"}, "spec", "management")
+	_ = unstructured.SetNestedMap(np.Object, map[string]interface{}{
+		"type": "AWS",
+		"aws": map[string]interface{}{
+			"instanceType": "m5.large",
+			"subnet":       map[string]interface{}{"id": "subnet-test"},
+		},
+	}, "spec", "platform")
+
+	return np
 }

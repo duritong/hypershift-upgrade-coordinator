@@ -120,13 +120,35 @@ spec:
   rolloutPolicy:
     maxParallelNodePools: 1
 
-  # Ordered sequence of rollout groups
+  # Ordered sequence of rollout groups with optional group-level config references
   nodePoolGroups:
     - name: infra
       startAt: "2026-08-15T04:00:00Z"
+      config:
+        - name: corp-kubelet-v2
     - name: compute
       startAt: "2026-08-15T05:00:00Z"
+      config:
+        - name: corp-kubelet-v2
+
+  # Optional per-NodePool overrides for pools requiring specialized configurations
+  nodePoolConfigs:
+    - name: workers-compute-highmem
+      config:
+        - name: compute-highmem-v2
 ```
+
+Before applying this example, create the referenced ConfigMaps in the HostedCluster namespace with `immutable: true`. Replace `workers-compute-highmem` with an existing NodePool belonging to that HostedCluster. Each config/tuning list supports at most 10 distinct references.
+
+### Configuration & IDMS Rollouts (Same OCP Version)
+
+Updating `NodePool.spec.config`/`spec.tuningConfig` across multiple pools directly—or updating `HostedCluster.spec.imageContentSources` directly—causes HyperShift to drain nodes in every `NodePool` simultaneously. On topology-split clusters (such as a 3-node cluster with 3 single-node AZ `NodePool`s), concurrent drains leave zero schedulable capacity for PodDisruptionBudgets and core workloads, deadlocking the rollout. Routing these changes through `HostedClusterUpgrade` (with ArgoCD `ignoreDifferences` configured per the [GitOps Integration Guide](gitops.md)) serializes them under `nodePoolGroups` and `rolloutPolicy.maxParallelNodePools` (default `1`) so only one pool rolls out at a time:
+
+1. Set `targetReleaseImage` to the cluster's current running digest-pinned release image (`samePayload`).
+2. Configure desired `controlPlane.imageContentSources`, `nodePoolGroups[].config`/`tuningConfig`, or `nodePoolConfigs[]` referencing new `immutable: true` ConfigMaps.
+3. Apply the update: HUC detects the plan change via `status.completedPlanHash`, locks worker pools before any cluster-wide mirror mutation, and rolls out pools sequentially without any OpenShift version jump.
+
+For image mirror changes (`controlPlane.imageContentSources`), HUC verifies the contents (or deletion when clearing) of CPO's `ignition-config-40-image-content-source` ConfigMap before releasing workers. Each pool must then advance its recorded rollout hash; readiness at the unchanged OpenShift version is insufficient, and missing rollout baseline annotations block image mirror changes rather than allowing an unverified rollout. Existing `Completed` resources without a plan hash are reverified before recording one.
 
 Apply the manifest:
 ```bash

@@ -31,3 +31,26 @@ func TestObservedInfrastructureRBACIsReadOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigMapRBACIsMinimal(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "config", "rbac", "role.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var role rbacv1.ClusterRole
+	if err := yaml.Unmarshal(data, &role); err != nil {
+		t.Fatal(err)
+	}
+	for _, rule := range role.Rules {
+		for _, resource := range rule.Resources {
+			if resource != "configmaps" {
+				continue
+			}
+			for _, verb := range rule.Verbs {
+				if verb != "get" && verb != "update" && verb != "patch" {
+					t.Fatalf("configmaps has unnecessary %s permission", verb)
+				}
+			}
+		}
+	}
+}

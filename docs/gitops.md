@@ -50,18 +50,21 @@ spec:
   
   # Ignore live mutations made by the HyperShift Upgrade Coordinator
   ignoreDifferences:
-    # 1. Ignore release image mutations on the HostedCluster spec
+    # 1. Ignore release image and imageContentSources mutations on the HostedCluster spec
     - group: hypershift.openshift.io
       kind: HostedCluster
       jsonPointers:
         - /spec/release/image
+        - /spec/imageContentSources
 
-    # 2. Ignore release image and pause mutations on the NodePool spec
+    # 2. Ignore release image, pause, and config mutations on the NodePool spec
     - group: hypershift.openshift.io
       kind: NodePool
       jsonPointers:
         - /spec/release/image
         - /spec/pausedUntil
+        - /spec/config
+        - /spec/tuningConfig
 ```
 
 ---
@@ -145,12 +148,19 @@ spec:
 
 ## 4. Ownership Boundaries & Operational Guidelines
 
-- **Creation vs. Delegation:** Git owns initial resource creation and non-delegated configuration. After resource creation, HostedCluster `spec.release.image` and NodePool `spec.release.image` / `spec.pausedUntil` are managed by HUC.
+- **Creation vs. Delegation:** Git owns initial resource creation and non-delegated configuration. After resource creation, HostedCluster `spec.release.image` / `spec.imageContentSources` and NodePool `spec.release.image` / `spec.pausedUntil` / `spec.config` / `spec.tuningConfig` are managed by HUC.
+- **Immutable ConfigMaps & Prune Safety:** All ConfigMaps referenced in `spec.config` or `spec.tuningConfig` must set `immutable: true`. When updating configurations in Git, always create a new ConfigMap (e.g., via Kustomize hash suffix or Helm content-hash helper) rather than editing an existing ConfigMap in place, so HyperShift does not initiate uncoordinated rollouts. Annotate ConfigMaps with `argocd.argoproj.io/sync-options: Prune=false` so ArgoCD does not prune outgoing ConfigMaps while staggered NodePool groups are still waiting for their maintenance window; HUC additionally holds an in-use finalizer (`upgrade.huc.0xshift.dev/in-use-<hash>`) on referenced and in-flight ConfigMaps: rollout convergence releases the finalizer from outgoing ConfigMaps, while active referenced ConfigMaps retain their finalizer until superseded by a later rollout or `HostedClusterUpgrade` deletion.
+- **Helm Chart Integration (e.g. `hosted-cluster` fleet Helm chart):**
+  - **IDMS Mirrors:** Render `HostedCluster.spec.imageContentSources` from values (e.g. `.Values.idms_mirrors`), and render the same list under `HostedClusterUpgrade.spec.controlPlane.imageContentSources`. With `RespectIgnoreDifferences=true`, automated updates from mirror pipelines update HCU while ArgoCD leaves the live HostedCluster alone until HUC coordinates the rollout.
+  - **Node ConfigMaps:** In the Helm template, name ConfigMaps with a content hash (e.g. `{{ $content | sha256sum | trunc 8 }}`) and set `immutable: true`. Render these names in `HostedClusterUpgrade.spec.nodePoolGroups[].config`. When values change, Helm emits the new ConfigMap, ArgoCD ignores NodePool drift, and HUC drives the group rollout on schedule.
+- **Brownfield Cluster Adoption:** Existing clusters with static ConfigMaps and live workloads can be adopted with zero downtime and zero node restarts:
+  1. Add `immutable: true` to existing ConfigMap templates (Kubernetes permits transitioning from mutable to immutable in place).
+  2. Configure ArgoCD `ignoreDifferences` for `/spec/config`, `/spec/tuningConfig`, and `/spec/imageContentSources`.
+  3. Populate `HostedClusterUpgrade` with `targetReleaseImage` matching the running release (`samePayload`) and reference existing ConfigMaps / IDMS.
+  4. HUC preflight checks verify that live resources already match the targets, certify `Completed`, and record `status.completedPlanHash` without mutating live resources or locking workers.
 - **Bootstrapping & Future Upgrades:** A `HostedClusterUpgrade` manifest can be committed alongside initial cluster resources targeting the cluster's initial release image (same version and exact digest). HUC verifies and adopts the existing control plane without rewriting it. NodePools already on the target do not roll out; any lagging NodePool is upgraded according to its group schedule and the configured concurrency limit, so confirm worker alignment or schedule the groups before onboarding. To execute a subsequent upgrade, update `targetReleaseImage` (and optional `intermediateReleaseImage`) in the existing manifest; the CR need not be recreated.
 - **NodePool Membership:** Keep NodePool membership and group labels stable during active rollouts. New NodePools should be provisioned before an upgrade starts or after it finishes.
 - **Independent User Pauses:** If an SRE sets `spec.pausedUntil: "true"` on a NodePool manually, HUC preserves this pause and will not unpause the pool upon completing other rollouts.
-
----
 
 ## 5. ArgoCD Custom Lua Health Check
 

@@ -90,7 +90,7 @@ func TestWorkerCompletionRequiresFreshPositiveEvidence(t *testing.T) {
 			case "unavailable":
 				_ = unstructured.SetNestedField(md.Object, int64(3), "spec", "replicas")
 			case "native disagreement":
-				_ = unstructured.SetNestedMap(md.Object, map[string]interface{}{"upToDateReplicas": int64(0), "availableReplicas": int64(1)}, "status", "v1beta2")
+				_ = unstructured.SetNestedMap(md.Object, map[string]interface{}{"availableReplicas": int64(0), "readyReplicas": int64(1)}, "status", "v1beta2")
 			case "stale NP":
 				np.SetGeneration(3)
 			case "missing conditions":
@@ -183,5 +183,268 @@ func TestWorkerAutoscalingRequiresAuthoritativeDesiredPopulation(t *testing.T) {
 		if err != nil || a.total != int32(desired) || a.complete != (desired == 0) {
 			t.Fatalf("desired=%d assessment=%+v err=%v", desired, a, err)
 		}
+	}
+}
+
+func readyChildMachineSet(backing *unstructured.Unstructured, revision string) *unstructured.Unstructured {
+	ms := &unstructured.Unstructured{}
+	ms.SetGroupVersionKind(gvkMachineSet)
+	ms.SetName(backing.GetName() + "-ms-" + revision)
+	ms.SetNamespace(backing.GetNamespace())
+	ms.SetGeneration(1)
+	replicas, _, _ := unstructured.NestedInt64(backing.Object, "spec", "replicas")
+	_ = unstructured.SetNestedField(ms.Object, replicas, "spec", "replicas")
+	bootstrap, _, _ := unstructured.NestedString(backing.Object, "spec", "template", "spec", "bootstrap", "dataSecretName")
+	_ = unstructured.SetNestedField(ms.Object, bootstrap, "spec", "template", "spec", "bootstrap", "dataSecretName")
+	_ = unstructured.SetNestedField(ms.Object, map[string]interface{}{
+		workerDeploymentNameLabel: backing.GetName(),
+	}, "metadata", "labels")
+	_ = unstructured.SetNestedField(ms.Object, map[string]interface{}{
+		workerDeploymentRevision: revision,
+		workerPoolAnnotation:     backing.GetAnnotations()[workerPoolAnnotation],
+	}, "metadata", "annotations")
+	for _, field := range []string{"replicas", "readyReplicas", "availableReplicas", "observedGeneration"} {
+		_ = unstructured.SetNestedField(ms.Object, replicas, "status", field)
+	}
+	return ms
+}
+
+func TestReplaceAssessmentSucceedsWithZeroV1Beta2UpToDateReplicas(t *testing.T) {
+	np := regressionNP("workers", "")
+	md := readyWorkerFixture(np, regressionImage("4.21.0"))
+	mdAnnos := md.GetAnnotations()
+	mdAnnos[workerDeploymentRevision] = "1"
+	md.SetAnnotations(mdAnnos)
+	// CAPI v1.14+ reports upToDateReplicas=0 because kubelet version != OCP version.
+	_ = unstructured.SetNestedMap(md.Object, map[string]interface{}{
+		"upToDateReplicas":  int64(0),
+		"availableReplicas": int64(1),
+		"readyReplicas":     int64(1),
+	}, "status", "v1beta2")
+	ms := readyChildMachineSet(md, "1")
+	c := &regressionClient{objects: []client.Object{np, md, ms}}
+	r := &HostedClusterUpgradeReconciler{Client: c}
+	a, err := r.assessWorker(context.Background(), np, "example", regressionImage("4.21.0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !a.complete {
+		t.Fatalf("assessment failed on CAPI v1.14 upToDateReplicas=0: %+v", a)
+	}
+}
+
+func TestReplaceAssessmentBlocksWhileOldMachineSetHasReplicas(t *testing.T) {
+	np := regressionNP("workers", "")
+	md := readyWorkerFixture(np, regressionImage("4.21.0"))
+	mdAnnos := md.GetAnnotations()
+	mdAnnos[workerDeploymentRevision] = "2"
+	md.SetAnnotations(mdAnnos)
+	msOld := readyChildMachineSet(md, "1") // old revision still has 1 replica
+	msNew := readyChildMachineSet(md, "2")
+	c := &regressionClient{objects: []client.Object{np, md, msOld, msNew}}
+	r := &HostedClusterUpgradeReconciler{Client: c}
+	a, err := r.assessWorker(context.Background(), np, "example", regressionImage("4.21.0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.complete {
+		t.Fatalf("assessment should not be complete while older MachineSet has replicas: %+v", a)
+	}
+	if !strings.Contains(a.reason, "Waiting for older child MachineSet") {
+		t.Fatalf("unexpected reason: %q", a.reason)
+	}
+}
+
+func TestInPlaceConfigDegradedSurfacesMCDReason(t *testing.T) {
+	np := regressionNP("workers", "")
+	ms := readyWorkerFixture(np, regressionImage("4.21.0"))
+	_ = unstructured.SetNestedField(np.Object, "InPlace", "spec", "management", "upgradeType")
+	ms.SetGroupVersionKind(gvkMachineSet)
+	ms.SetAnnotations(map[string]string{
+		workerPoolAnnotation:      client.ObjectKeyFromObject(np).String(),
+		workerCurrentConfig:       "config-hash",
+		workerTargetConfig:        "config-hash",
+		workerInPlaceUpgradeFalse: "Node worker-0 in nodepool degraded: failed to apply MachineConfig 99-bad: syntax error",
+	})
+	_ = unstructured.SetNestedField(np.Object, "old-version", "status", "version")
+	np.SetGeneration(2)
+	ms.SetGeneration(3)
+	_ = unstructured.SetNestedField(ms.Object, "user-data-workers-new-hash", "spec", "template", "spec", "bootstrap", "dataSecretName")
+	c := &regressionClient{objects: []client.Object{np, ms}}
+	r := &HostedClusterUpgradeReconciler{Client: c}
+	a, err := r.assessWorker(context.Background(), np, "example", regressionImage("4.21.0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.complete {
+		t.Fatalf("assessment should be incomplete when degraded: %+v", a)
+	}
+	if !strings.Contains(a.reason, "InPlace worker rollout degraded: Node worker-0 in nodepool degraded") {
+		t.Fatalf("expected degraded MCD reason, got: %q", a.reason)
+	}
+}
+
+func TestTuningConfigPerformanceProfileWaitsForNTOProgressing(t *testing.T) {
+	np := regressionNP("workers", "")
+	md := readyWorkerFixture(np, regressionImage("4.21.0"))
+	conditions, _, _ := unstructured.NestedSlice(np.Object, "status", "conditions")
+	conditions = append(conditions, map[string]interface{}{
+		"type":               "performance.operator.openshift.io/Progressing",
+		"status":             "True",
+		"observedGeneration": np.GetGeneration(),
+		"reason":             "Progressing",
+		"message":            "Applying performance profile",
+	})
+	_ = unstructured.SetNestedSlice(np.Object, conditions, "status", "conditions")
+	c := &regressionClient{objects: []client.Object{np, md}}
+	r := &HostedClusterUpgradeReconciler{Client: c}
+	a, err := r.assessWorker(context.Background(), np, "example", regressionImage("4.21.0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.complete {
+		t.Fatalf("assessment should wait while PerformanceProfile is progressing: %+v", a)
+	}
+	if !strings.Contains(a.reason, "Waiting for Node Tuning PerformanceProfile convergence") {
+		t.Fatalf("unexpected reason: %q", a.reason)
+	}
+}
+
+func TestNodePoolConfigInvalidBlocksAssessment(t *testing.T) {
+	np := regressionNP("workers", "")
+	md := readyWorkerFixture(np, regressionImage("4.21.0"))
+	conditions, _, _ := unstructured.NestedSlice(np.Object, "status", "conditions")
+	conditions = append(conditions, map[string]interface{}{
+		"type":               "ValidMachineConfig",
+		"status":             "False",
+		"observedGeneration": np.GetGeneration(),
+		"reason":             "ValidationFailed",
+		"message":            "ConfigMap corp-mc missing key 'config'",
+	})
+	_ = unstructured.SetNestedSlice(np.Object, conditions, "status", "conditions")
+	c := &regressionClient{objects: []client.Object{np, md}}
+	r := &HostedClusterUpgradeReconciler{Client: c}
+	a, err := r.assessWorker(context.Background(), np, "example", regressionImage("4.21.0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.complete {
+		t.Fatalf("assessment should fail when ValidMachineConfig is False: %+v", a)
+	}
+	if !strings.Contains(a.reason, "Invalid NodePool config: ConfigMap corp-mc missing key 'config'") {
+		t.Fatalf("unexpected reason: %q", a.reason)
+	}
+}
+
+func TestInPlaceVersionUpgradeUpdatedCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want int32
+	}{
+		{"unstarted locked pool on 4.20.0", 0},
+		{"pre-propagation on 4.21.0 spec", 0},
+		{"mid-flight 4.20 to 4.21 upgrade", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			np := regressionNP("workers", "")
+			np.SetGeneration(1)
+			ms := readyWorkerFixture(np, regressionImage("4.20.0"))
+			_ = unstructured.SetNestedField(np.Object, "InPlace", "spec", "management", "upgradeType")
+			_ = unstructured.SetNestedField(np.Object, int64(3), "spec", "replicas")
+			_ = unstructured.SetNestedField(np.Object, int64(3), "status", "replicas")
+			_ = unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"ocpVersion": "4.20.0", "readyNodeCount": int64(3)}}, "status", "nodesInfo", "nodeVersions")
+			ms.SetGroupVersionKind(gvkMachineSet)
+			_ = unstructured.SetNestedField(ms.Object, int64(3), "spec", "replicas")
+			for _, field := range []string{"replicas", "readyReplicas", "availableReplicas"} {
+				_ = unstructured.SetNestedField(ms.Object, int64(3), "status", field)
+			}
+			msAnnos := map[string]string{
+				workerPoolAnnotation: client.ObjectKeyFromObject(np).String(),
+				workerCurrentConfig:  "config-hash",
+				workerTargetConfig:   "config-hash",
+			}
+			switch tc.name {
+			case "unstarted locked pool on 4.20.0":
+				_ = unstructured.SetNestedField(np.Object, "true", "spec", "pausedUntil")
+			case "pre-propagation on 4.21.0 spec":
+				np.SetGeneration(2)
+				_ = unstructured.SetNestedField(np.Object, regressionImage("4.21.0"), "spec", "release", "image")
+			case "mid-flight 4.20 to 4.21 upgrade":
+				np.SetGeneration(2)
+				_ = unstructured.SetNestedField(np.Object, regressionImage("4.21.0"), "spec", "release", "image")
+				msAnnos[workerTargetConfig] = "4.21-hash"
+				msAnnos[workerInPlaceUpgradeTrue] = "Nodepool update in progress. Target Config version: 4.21-hash. Total Nodes: 3. Upgraded: 2"
+				_ = unstructured.SetNestedField(ms.Object, "user-data-workers-4.21-hash", "spec", "template", "spec", "bootstrap", "dataSecretName")
+			}
+			ms.SetAnnotations(msAnnos)
+			r := &HostedClusterUpgradeReconciler{Client: &regressionClient{objects: []client.Object{np, ms}}}
+			a, err := r.assessWorker(context.Background(), np, "example", regressionImage("4.21.0"))
+			if err != nil || a.complete || a.total != 3 || a.updated != tc.want {
+				t.Fatalf("assessment=%+v err=%v, want complete=false total=3 updated=%d", a, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestReplaceVersionUpgradeUpdatedCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want int32
+	}{
+		{"unstarted pool on 4.20.0", 0},
+		{"pre-propagation template version 4.20.0", 0},
+		{"pre-propagation bootstrap fallback", 0},
+		{"mid-flight version upgrade template version 4.21.0", 2},
+		{"mid-flight version upgrade bootstrap fallback", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			np := regressionNP("workers", "")
+			np.SetGeneration(1)
+			md := readyWorkerFixture(np, regressionImage("4.20.0"))
+			_ = unstructured.SetNestedField(np.Object, int64(3), "spec", "replicas")
+			_ = unstructured.SetNestedField(np.Object, int64(3), "status", "replicas")
+			_ = unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"ocpVersion": "4.20.0", "readyNodeCount": int64(3)}}, "status", "nodesInfo", "nodeVersions")
+			_ = unstructured.SetNestedField(md.Object, int64(3), "spec", "replicas")
+			for _, field := range []string{"replicas", "updatedReplicas", "readyReplicas", "availableReplicas"} {
+				_ = unstructured.SetNestedField(md.Object, int64(3), "status", field)
+			}
+			mdAnnos := md.GetAnnotations()
+			mdAnnos[workerDeploymentRevision] = "1"
+			md.SetAnnotations(mdAnnos)
+			msOld := readyChildMachineSet(md, "1")
+			objects := []client.Object{np, md, msOld}
+			switch tc.name {
+			case "pre-propagation template version 4.20.0":
+				np.SetGeneration(2)
+				_ = unstructured.SetNestedField(np.Object, regressionImage("4.21.0"), "spec", "release", "image")
+				_ = unstructured.SetNestedField(md.Object, "4.20.0", "spec", "template", "spec", "version")
+			case "pre-propagation bootstrap fallback":
+				np.SetGeneration(2)
+				_ = unstructured.SetNestedField(np.Object, regressionImage("4.21.0"), "spec", "release", "image")
+			case "mid-flight version upgrade template version 4.21.0", "mid-flight version upgrade bootstrap fallback":
+				np.SetGeneration(2)
+				_ = unstructured.SetNestedField(np.Object, regressionImage("4.21.0"), "spec", "release", "image")
+				for _, field := range []string{"replicas", "readyReplicas", "availableReplicas"} {
+					_ = unstructured.SetNestedField(msOld.Object, int64(1), "status", field)
+				}
+				mdAnnos[workerDeploymentRevision] = "2"
+				md.SetAnnotations(mdAnnos)
+				_ = unstructured.SetNestedField(md.Object, "user-data-workers-4.21-hash", "spec", "template", "spec", "bootstrap", "dataSecretName")
+				_ = unstructured.SetNestedField(md.Object, int64(2), "status", "updatedReplicas")
+				if tc.name == "mid-flight version upgrade template version 4.21.0" {
+					_ = unstructured.SetNestedField(md.Object, "4.21.0", "spec", "template", "spec", "version")
+				}
+				msNew := readyChildMachineSet(md, "2")
+				for _, field := range []string{"replicas", "readyReplicas", "availableReplicas"} {
+					_ = unstructured.SetNestedField(msNew.Object, int64(2), "status", field)
+				}
+				objects = append(objects, msNew)
+			}
+			r := &HostedClusterUpgradeReconciler{Client: &regressionClient{objects: objects}}
+			a, err := r.assessWorker(context.Background(), np, "example", regressionImage("4.21.0"))
+			if err != nil || a.complete || a.total != 3 || a.updated != tc.want {
+				t.Fatalf("assessment=%+v err=%v, want complete=false total=3 updated=%d", a, err, tc.want)
+			}
+		})
 	}
 }

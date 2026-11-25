@@ -19,10 +19,12 @@ package v1alpha1
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	hypershiftv1beta1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -36,7 +38,10 @@ var hostedclusterupgradelog = logf.Log.WithName("hostedclusterupgrade-resource")
 
 func (r *HostedClusterUpgrade) SetupWebhookWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewWebhookManagedBy(mgr, &HostedClusterUpgrade{}).
-		WithValidator(&HostedClusterUpgradeCustomValidator{Client: mgr.GetClient()}).
+		WithValidator(&HostedClusterUpgradeCustomValidator{
+			Client:    mgr.GetClient(),
+			APIReader: mgr.GetAPIReader(),
+		}).
 		Complete()
 }
 
@@ -44,7 +49,18 @@ func (r *HostedClusterUpgrade) SetupWebhookWithManager(mgr ctrl.Manager) error {
 
 // +kubebuilder:object:generate=false
 type HostedClusterUpgradeCustomValidator struct {
-	Client client.Client
+	Client    client.Client
+	APIReader client.Reader
+}
+
+func (v *HostedClusterUpgradeCustomValidator) reader() client.Reader {
+	if v.APIReader != nil {
+		return v.APIReader
+	}
+	if v.Client != nil {
+		return v.Client
+	}
+	return nil
 }
 
 var _ admission.Validator[*HostedClusterUpgrade] = &HostedClusterUpgradeCustomValidator{}
@@ -65,21 +81,80 @@ func (v *HostedClusterUpgradeCustomValidator) ValidateUpdate(ctx context.Context
 		return nil, err
 	}
 
-	// Only validate version progression when target or intermediate release images are modified
+	// Validate version progression and config references when release or configs are modified
 	if oldObj.Spec.TargetReleaseImage != newObj.Spec.TargetReleaseImage ||
-		oldObj.Spec.IntermediateReleaseImage != newObj.Spec.IntermediateReleaseImage {
+		oldObj.Spec.IntermediateReleaseImage != newObj.Spec.IntermediateReleaseImage ||
+		!imageContentSourcesEqual(oldObj.Spec.ControlPlane.ImageContentSources, newObj.Spec.ControlPlane.ImageContentSources) ||
+		!nodePoolGroupConfigsEqual(oldObj.Spec.NodePoolGroups, newObj.Spec.NodePoolGroups) ||
+		!nodePoolConfigsEqual(oldObj.Spec.NodePoolConfigs, newObj.Spec.NodePoolConfigs) {
 		return nil, v.validateUpgradeSpec(ctx, newObj)
 	}
-	if v.Client != nil {
+	if rdr := v.reader(); rdr != nil {
 		hc := &unstructured.Unstructured{}
 		hc.SetGroupVersionKind(hypershiftv1beta1.GroupVersion.WithKind("HostedCluster"))
-		if err := v.Client.Get(ctx, client.ObjectKeyFromObject(newObj), hc); err != nil {
+		if err := rdr.Get(ctx, client.ObjectKeyFromObject(newObj), hc); err != nil {
 			return nil, err
 		}
 		return nil, RejectControlPlaneReleaseOverride(hc)
 	}
 
 	return nil, nil
+}
+
+func localObjectRefsEqual(a, b *[]corev1.LocalObjectReference) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	if a == nil {
+		return true
+	}
+	return slices.Equal(*a, *b)
+}
+
+func imageContentSourcesEqual(a, b *[]ImageContentSource) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	if a == nil {
+		return true
+	}
+	if len(*a) != len(*b) {
+		return false
+	}
+	for i := range *a {
+		if (*a)[i].Source != (*b)[i].Source || !slices.Equal((*a)[i].Mirrors, (*b)[i].Mirrors) {
+			return false
+		}
+	}
+	return true
+}
+
+func nodePoolGroupConfigsEqual(a, b []NodePoolGroupSpec) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name ||
+			!localObjectRefsEqual(a[i].Config, b[i].Config) ||
+			!localObjectRefsEqual(a[i].TuningConfig, b[i].TuningConfig) {
+			return false
+		}
+	}
+	return true
+}
+
+func nodePoolConfigsEqual(a, b []NodePoolConfigSpec) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name ||
+			!localObjectRefsEqual(a[i].Config, b[i].Config) ||
+			!localObjectRefsEqual(a[i].TuningConfig, b[i].TuningConfig) {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidateDelete implements admission.Validator so a webhook will be registered for the type
@@ -103,6 +178,59 @@ func ValidateUpgradeSpecFields(spec HostedClusterUpgradeSpec) error {
 			return fmt.Errorf("spec.nodePoolGroups[%d].name duplicates group %q", i, group.Name)
 		}
 		names[group.Name] = struct{}{}
+		if err := validateConfigReferences(group.Config, "nodePoolGroups", i, "config"); err != nil {
+			return err
+		}
+		if err := validateConfigReferences(group.TuningConfig, "nodePoolGroups", i, "tuningConfig"); err != nil {
+			return err
+		}
+	}
+	if len(spec.NodePoolConfigs) > 128 {
+		return fmt.Errorf("spec.nodePoolConfigs must contain at most 128 entries")
+	}
+	poolNames := make(map[string]struct{}, len(spec.NodePoolConfigs))
+	for i, pool := range spec.NodePoolConfigs {
+		if strings.TrimSpace(pool.Name) == "" {
+			return fmt.Errorf("spec.nodePoolConfigs[%d].name must not be blank", i)
+		}
+		if _, exists := poolNames[pool.Name]; exists {
+			return fmt.Errorf("spec.nodePoolConfigs[%d].name duplicates pool %q", i, pool.Name)
+		}
+		poolNames[pool.Name] = struct{}{}
+		if err := validateConfigReferences(pool.Config, "nodePoolConfigs", i, "config"); err != nil {
+			return err
+		}
+		if err := validateConfigReferences(pool.TuningConfig, "nodePoolConfigs", i, "tuningConfig"); err != nil {
+			return err
+		}
+	}
+	if spec.ControlPlane.ImageContentSources != nil {
+		if len(*spec.ControlPlane.ImageContentSources) > 255 {
+			return fmt.Errorf("spec.controlPlane.imageContentSources must contain at most 255 entries")
+		}
+		sources := make(map[string]struct{}, len(*spec.ControlPlane.ImageContentSources))
+		for i, ics := range *spec.ControlPlane.ImageContentSources {
+			if strings.TrimSpace(ics.Source) == "" {
+				return fmt.Errorf("spec.controlPlane.imageContentSources[%d].source must not be blank", i)
+			}
+			if _, exists := sources[ics.Source]; exists {
+				return fmt.Errorf("spec.controlPlane.imageContentSources[%d].source duplicates source %q", i, ics.Source)
+			}
+			sources[ics.Source] = struct{}{}
+			if len(ics.Mirrors) > 255 {
+				return fmt.Errorf("spec.controlPlane.imageContentSources[%d].mirrors must contain at most 255 entries", i)
+			}
+			mirrors := make(map[string]struct{}, len(ics.Mirrors))
+			for j, mirror := range ics.Mirrors {
+				if strings.TrimSpace(mirror) == "" {
+					return fmt.Errorf("spec.controlPlane.imageContentSources[%d].mirrors[%d] must not be blank", i, j)
+				}
+				if _, exists := mirrors[mirror]; exists {
+					return fmt.Errorf("spec.controlPlane.imageContentSources[%d].mirrors[%d] duplicates mirror %q", i, j, mirror)
+				}
+				mirrors[mirror] = struct{}{}
+			}
+		}
 	}
 	if spec.PausedUntil != nil {
 		pause := *spec.PausedUntil
@@ -113,6 +241,26 @@ func ValidateUpgradeSpecFields(spec HostedClusterUpgradeSpec) error {
 		}
 	}
 	return validateNodePoolGroupSchedule(spec.NodePoolGroups)
+}
+
+func validateConfigReferences(refs *[]corev1.LocalObjectReference, collection string, index int, field string) error {
+	if refs == nil {
+		return nil
+	}
+	if len(*refs) > 10 {
+		return fmt.Errorf("spec.%s[%d].%s must contain at most 10 references", collection, index, field)
+	}
+	for i, ref := range *refs {
+		if strings.TrimSpace(ref.Name) == "" {
+			return fmt.Errorf("spec.%s[%d].%s[%d].name must not be blank", collection, index, field, i)
+		}
+		for j := range i {
+			if (*refs)[j].Name == ref.Name {
+				return fmt.Errorf("spec.%s[%d].%s[%d].name duplicates reference %q", collection, index, field, i, ref.Name)
+			}
+		}
+	}
+	return nil
 }
 
 func validateNodePoolGroupSchedule(groups []NodePoolGroupSpec) error {
@@ -137,7 +285,7 @@ func validateNodePoolGroupSchedule(groups []NodePoolGroupSpec) error {
 
 // validateUpgradeSpec aggregates our core SRE API safety validation gates.
 func (v *HostedClusterUpgradeCustomValidator) validateUpgradeSpec(ctx context.Context, r *HostedClusterUpgrade) error {
-	cli := v.Client
+	cli := v.reader()
 	if cli == nil {
 		// Local fields are already validated; only cluster-dependent checks are skipped.
 		return nil
@@ -170,6 +318,14 @@ func (v *HostedClusterUpgradeCustomValidator) validateUpgradeSpec(ctx context.Co
 	// 3. Use status version for progression while retaining the image digest
 	// as the immutable identity required for same-version baseline adoption.
 	if err := validateUpgradePath(currentVersion, currentImage, r.Spec.TargetReleaseImage, r.Spec.IntermediateReleaseImage, false); err != nil {
+		return err
+	}
+
+	// 4. Validate NodePool configuration references and ConfigMap immutability/payloads
+	if err := ValidateNodePoolConfigMembership(ctx, cli, r); err != nil {
+		return err
+	}
+	if _, err := ValidateUpgradePlanConfigs(ctx, cli, r); err != nil {
 		return err
 	}
 

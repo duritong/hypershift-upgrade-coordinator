@@ -138,6 +138,9 @@ func newUpgradeFlow(t *testing.T, eus bool, strategy string, pools int, parallel
 		np.SetGeneration(1)
 		backing := flowReadyWorker(np, regressionImage("4.20.0"), strategy)
 		c.objects = append(c.objects, np, backing)
+		if strategy != "InPlace" {
+			c.objects = append(c.objects, flowReplaceChildMachineSet(backing, "1"))
+		}
 	}
 	g := newAccessGuest(t, clock.Now().Add(time.Hour))
 	setFlowGuestRelease(g, regressionImage("4.20.0"))
@@ -155,14 +158,78 @@ func flowReadyWorker(np *unstructured.Unstructured, image, strategy string) *uns
 	config := "config-" + version
 	annotations := np.GetAnnotations()
 	annotations[workerCurrentConfig] = config
+	annotations[workerCurrentRolloutConfig] = "rollout-" + version
 	np.SetAnnotations(annotations)
 	_ = unstructured.SetNestedField(backing.Object, "user-data-"+np.GetName()+"-"+config, "spec", "template", "spec", "bootstrap", "dataSecretName")
+	rolloutWithVer := "rollout-" + version + "-" + version
 	if strategy == "InPlace" {
 		_ = unstructured.SetNestedField(np.Object, strategy, "spec", "management", "upgradeType")
 		backing.SetGroupVersionKind(gvkMachineSet)
-		backing.SetAnnotations(map[string]string{workerPoolAnnotation: client.ObjectKeyFromObject(np).String(), workerCurrentConfig: config, workerTargetConfig: config})
+		backing.SetAnnotations(map[string]string{
+			workerPoolAnnotation:      client.ObjectKeyFromObject(np).String(),
+			workerCurrentConfig:       config,
+			workerTargetConfig:        config,
+			workerTargetRolloutConfig: rolloutWithVer,
+		})
+	} else {
+		mdAnnos := backing.GetAnnotations()
+		if mdAnnos == nil {
+			mdAnnos = map[string]string{}
+		}
+		mdAnnos[workerDeploymentRevision] = "1"
+		mdAnnos[workerTargetRolloutConfig] = rolloutWithVer
+		backing.SetAnnotations(mdAnnos)
 	}
 	return backing
+}
+
+func flowReplaceChildMachineSet(md *unstructured.Unstructured, rev string) *unstructured.Unstructured {
+	desired, _, _ := unstructured.NestedInt64(md.Object, "spec", "replicas")
+	bootstrap, _, _ := unstructured.NestedString(md.Object, "spec", "template", "spec", "bootstrap", "dataSecretName")
+	ms := &unstructured.Unstructured{}
+	ms.SetGroupVersionKind(gvkMachineSet)
+	ms.SetNamespace(md.GetNamespace())
+	ms.SetName(fmt.Sprintf("%s-rev-%s", md.GetName(), rev))
+	ms.SetGeneration(1)
+	ms.SetLabels(map[string]string{workerDeploymentNameLabel: md.GetName()})
+	ms.SetAnnotations(map[string]string{workerDeploymentRevision: rev})
+	_ = unstructured.SetNestedField(ms.Object, desired, "spec", "replicas")
+	_ = unstructured.SetNestedField(ms.Object, bootstrap, "spec", "template", "spec", "bootstrap", "dataSecretName")
+	for _, field := range []string{"replicas", "readyReplicas", "availableReplicas"} {
+		_ = unstructured.SetNestedField(ms.Object, desired, "status", field)
+	}
+	_ = unstructured.SetNestedField(ms.Object, int64(1), "status", "observedGeneration")
+	return ms
+}
+
+func (f *upgradeFlow) advanceReplaceChildMachineSets(md *unstructured.Unstructured) {
+	msList := &unstructured.UnstructuredList{}
+	msList.SetGroupVersionKind(gvkMachineSet)
+	if err := f.c.List(context.Background(), msList, client.InNamespace(md.GetNamespace())); err != nil {
+		f.t.Fatalf("list child MachineSets: %v", err)
+	}
+	nextRevNum := 1
+	for i := range msList.Items {
+		ms := msList.Items[i].DeepCopy()
+		if ms.GetLabels()[workerDeploymentNameLabel] != md.GetName() {
+			continue
+		}
+		nextRevNum++
+		_ = unstructured.SetNestedField(ms.Object, int64(0), "spec", "replicas")
+		for _, field := range []string{"replicas", "readyReplicas", "availableReplicas"} {
+			_ = unstructured.SetNestedField(ms.Object, int64(0), "status", field)
+		}
+		f.publish(ms)
+	}
+	rev := fmt.Sprintf("%d", nextRevNum)
+	mdAnnos := md.GetAnnotations()
+	if mdAnnos == nil {
+		mdAnnos = map[string]string{}
+	}
+	mdAnnos[workerDeploymentRevision] = rev
+	md.SetAnnotations(mdAnnos)
+	child := flowReplaceChildMachineSet(md, rev)
+	_ = f.c.Create(context.Background(), child)
 }
 
 func (f *upgradeFlow) hcu() *upgradev1alpha1.HostedClusterUpgrade {
@@ -189,6 +256,24 @@ func (f *upgradeFlow) object(kind, name string) *unstructured.Unstructured {
 
 func (f *upgradeFlow) publish(obj client.Object) {
 	f.t.Helper()
+	if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == gvkMachineDeployment {
+		obs, _, _ := unstructured.NestedInt64(u.Object, "status", "observedGeneration")
+		rep, _, _ := unstructured.NestedInt64(u.Object, "status", "replicas")
+		upd, _, _ := unstructured.NestedInt64(u.Object, "status", "updatedReplicas")
+		avail, _, _ := unstructured.NestedInt64(u.Object, "status", "availableReplicas")
+		bootstrap, _, _ := unstructured.NestedString(u.Object, "spec", "template", "spec", "bootstrap", "dataSecretName")
+		rev := u.GetAnnotations()[workerDeploymentRevision]
+		if obs >= u.GetGeneration() && rep == upd && rep == avail && bootstrap != "" {
+			cur := &unstructured.Unstructured{}
+			cur.SetGroupVersionKind(gvkMachineSet)
+			err := f.c.Get(context.Background(), client.ObjectKey{Namespace: u.GetNamespace(), Name: fmt.Sprintf("%s-rev-%s", u.GetName(), rev)}, cur)
+			curBootstrap, _, _ := unstructured.NestedString(cur.Object, "spec", "template", "spec", "bootstrap", "dataSecretName")
+			curRep, _, _ := unstructured.NestedInt64(cur.Object, "status", "replicas")
+			if err != nil || curBootstrap != bootstrap || curRep != rep {
+				f.advanceReplaceChildMachineSets(u)
+			}
+		}
+	}
 	if err := f.c.store(obj); err != nil {
 		f.t.Fatal(err)
 	}

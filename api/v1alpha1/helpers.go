@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"golang.org/x/mod/semver"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -291,4 +292,34 @@ func IsOCP422MigratorDeletesBug(versionInput, reason, message string) bool {
 		}
 	}
 	return true
+}
+
+// ResolveNodePoolDesiredConfig resolves the desired config and tuningConfig for a given NodePool,
+// applying precedence: explicit pool override (spec.nodePoolConfigs) > group-level configuration (spec.nodePoolGroups).
+// A nil return value indicates the field is unmanaged by HUC.
+func ResolveNodePoolDesiredConfig(spec HostedClusterUpgradeSpec, groupName, poolName string) (*[]corev1.LocalObjectReference, *[]corev1.LocalObjectReference) {
+	var desiredConfig *[]corev1.LocalObjectReference
+	var desiredTuningConfig *[]corev1.LocalObjectReference
+
+	for _, g := range spec.NodePoolGroups {
+		if g.Name == groupName {
+			desiredConfig = g.Config
+			desiredTuningConfig = g.TuningConfig
+			break
+		}
+	}
+
+	for _, p := range spec.NodePoolConfigs {
+		if p.Name == poolName {
+			if p.Config != nil {
+				desiredConfig = p.Config
+			}
+			if p.TuningConfig != nil {
+				desiredTuningConfig = p.TuningConfig
+			}
+			break
+		}
+	}
+
+	return desiredConfig, desiredTuningConfig
 }

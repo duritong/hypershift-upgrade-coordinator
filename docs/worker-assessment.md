@@ -13,8 +13,9 @@ HyperShift supports two distinct upgrade strategies for NodePools:
 - **Completion Criteria:** A Replace rollout is verified when:
   - The CAPI `MachineDeployment` reports `observedGeneration == generation`.
   - Replicas, updated replicas, and available replicas all match the desired count (`replicas == updatedReplicas == availableReplicas`).
+  - Upstream HyperShift `MachineDeploymentComplete` child `MachineSet` revision parity: child `MachineSet`s at older revisions report `replicas == 0`, and the child `MachineSet` matching `deployment.cluster.x-k8s.io/revision` reports `replicas == availableReplicas == desired`. (CAPI v1.14+ `status.v1beta2.upToDateReplicas` is intentionally not consulted because CAPI compares raw kubelet versions against OCP release versions).
   - The `NodePool` reports `Ready=True`, `UpdatingVersion=False`, and `UpdatingConfig=False`.
-  - The active release image and configuration hash match the target release.
+  - The active release image matches the target release, `hypershift.openshift.io/nodePoolCurrentRolloutConfig` is initialized, `hypershift.openshift.io/nodePoolInProgressRolloutConfig` is cleared, and (for IDMS mirror rollouts that record `baselineRolloutConfig`) `nodePoolCurrentRolloutConfig` has advanced past `baselineRolloutConfig`.
 
 ### B. InPlace Strategy (`MachineSet`)
 - **Mechanism:** Operating system and container runtime updates are applied in place to existing machines without recreating physical/virtual instances.
@@ -23,6 +24,10 @@ HyperShift supports two distinct upgrade strategies for NodePools:
   - All worker nodes have completed Machine Config Daemon (MCD) reconciliation.
   - The `NodePool` reports `Ready=True`, `UpdatingVersion=False`, and `UpdatingConfig=False`.
   - Active replicas match desired capacity and report healthy status.
+  - Failure surfacing: if any node degrades during MCD reconciliation, HCCO sets `hypershift.openshift.io/nodePoolUpgradeInProgressFalse` and HyperShift sets `UpdatingConfig=False` with `Reason: InplaceUpgradeFailed`; HUC extracts the degraded node and MCD failure message directly into `status.nodePoolStatuses[].blockers`.
+  - Progress telemetry: during active in-place rollouts, HUC parses `Upgraded: <N>` from `hypershift.openshift.io/nodePoolUpgradeInProgressTrue` so `Nodes.Updated` and rollout gauges advance per node rather than jumping 0 to 100%.
+
+Configuration-only rollouts use plan-aware completion and progress rather than version counts. Per-NodePool `config`/`tuningConfig` rollouts verify current-generation `NodePool` conditions (including `ValidTuningConfig=True` when `tuningConfig` is non-empty and `performance.operator.openshift.io/Available=True` when a `PerformanceProfile` is configured), cleared `nodePoolInProgressRolloutConfig`, and CAPI parity—so sysctl-only `Tuned` updates complete without changing `nodePoolCurrentRolloutConfig`. By contrast, `controlPlane.imageContentSources` mirror rollouts additionally persist each pool's pre-change `nodePoolCurrentRolloutConfig` in `baselineRolloutConfig` before actuation and require it to advance before declaring completion. Because `nodePoolCurrentRolloutConfig` excludes the release version, it must not be equated with the backing resource's versioned target rollout hash. Pending pools report zero updated nodes until new-target evidence is observed. Replace progress uses the current revision's available `MachineSet` replicas; InPlace progress is tied to the actual target configuration.
 
 ---
 

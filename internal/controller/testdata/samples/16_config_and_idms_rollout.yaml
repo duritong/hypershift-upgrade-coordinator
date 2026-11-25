@@ -1,0 +1,161 @@
+apiVersion: upgrade.0xshift.dev/v1alpha1
+kind: HostedClusterUpgrade
+metadata:
+  creationTimestamp: '2026-01-15T08:00:00Z'
+  generation: 1
+  name: example-cluster-01
+  namespace: clusters
+  resourceVersion: '100001'
+  uid: 00000000-0000-4000-8000-000000000001
+  finalizers:
+  - upgrade.huc.0xshift.dev/worker-locks
+spec:
+  controlPlane:
+    imageContentSources:
+    - mirrors:
+      - registry.example.com/mirror-ocp-release
+      source: registry.example.com/ocp-release
+  nodePoolGroups:
+  - config:
+    - name: corp-kubelet-v2
+    name: infra
+  - config:
+    - name: corp-kubelet-v2
+    name: compute
+    startAt: '2026-01-15T08:10:00Z'
+  nodePoolConfigs:
+  - config:
+    - name: compute-highmem-v2
+    name: workers-compute-a
+  rolloutPolicy:
+    maxParallelNodePools: 1
+  targetReleaseImage: registry.example.com/ocp-release/release:4.21.42-x86_64@sha256:2222222222222222222222222222222222222222222222222222222222222222
+status:
+  aggregatedNodeStatus:
+    ready: 6
+    total: 7
+    updated: 5
+  protectedConfigMaps:
+  - compute-highmem-v2
+  - corp-kubelet-v2
+  conditions:
+  - lastTransitionTime: '2026-01-15T08:05:00Z'
+    message: Observer credential maintenance outcome
+    observedGeneration: 1
+    reason: CredentialCurrent
+    status: 'True'
+    type: GuestAccessMaintenanceReady
+  - lastTransitionTime: '2026-01-15T08:05:00Z'
+    message: Credential presence and expiration only; not proof of observer authentication
+    observedGeneration: 1
+    reason: CredentialCurrent
+    status: 'True'
+    type: GuestCredentialAvailable
+  - lastTransitionTime: '2026-01-15T08:05:00Z'
+    message: Worker NodePool upgrades actively rolling out.
+    observedGeneration: 1
+    reason: UpgradingNodePools
+    status: 'False'
+    type: Ready
+  - lastTransitionTime: '2026-01-15T08:05:00Z'
+    message: Worker NodePool upgrades actively rolling out.
+    observedGeneration: 1
+    reason: UpgradeProgressing
+    status: 'True'
+    type: Progressing
+  - lastTransitionTime: '2026-01-15T08:05:00Z'
+    message: Worker NodePool upgrades actively rolling out.
+    observedGeneration: 1
+    reason: UpgradingNodePools
+    status: 'False'
+    type: Failing
+  - lastTransitionTime: '2026-01-15T08:20:00Z'
+    message: 'WorkerGuard: Ready'
+    observedGeneration: 1
+    reason: GuestReady
+    status: 'True'
+    type: GuestAssessmentReady
+  controlPlaneStatus:
+    step: Target
+    targetReleaseImage: registry.example.com/ocp-release/release:4.21.42-x86_64@sha256:2222222222222222222222222222222222222222222222222222222222222222
+    totalComponents: 2
+    upgradedComponents: 2
+    components:
+    - available: true
+      name: etcd
+      rolloutComplete: true
+      version: 4.21.42
+    - available: true
+      name: kube-apiserver
+      rolloutComplete: true
+      version: 4.21.42
+  guestAccess:
+    clusterID: 00000000-0000-4000-8000-000000000002
+    clusterVersionUID: 00000000-0000-4000-8000-000000000003
+    credentialAvailable: true
+    endpointRevision: '2222222222222222222222222222222222222222222222222222222222222222'
+    expiresAt: '2026-01-15T09:00:00Z'
+    hostedClusterUID: 00000000-0000-4000-8000-000000000004
+    maintenanceReady: true
+    observedGeneration: 1
+    observerUsability: Ready
+    profileRevision: observer-v2
+    reason: CredentialCurrent
+    secretName: guest-observer-00000000-0000-4000-8000-000000000004
+  guestAssessment:
+    blockerCount: 0
+    expectedVersion: 4.21.42
+    hostedClusterUID: 00000000-0000-4000-8000-000000000004
+    lastAttemptTime: '2026-01-15T08:20:00Z'
+    lastSuccessfulObservation: '2026-01-15T08:20:00Z'
+    observedGeneration: 1
+    operators:
+    - name: console
+      version: 4.21.42
+    - name: network
+      version: 4.21.42
+    planRevision: '3333333333333333333333333333333333333333333333333333333333333333'
+    purpose: WorkerGuard
+    reason: GuestReady
+    secretRevision: '100000'
+    secretUID: 00000000-0000-4000-8000-000000000005
+    state: Ready
+    truncated: false
+  initialVersion: 4.20.44
+  message: Worker NodePool upgrades actively rolling out.
+  nodeBlockersSummary: None
+  nodePoolStatuses:
+  - group: infra
+    name: workers-infra
+    nodes:
+      ready: 3
+      total: 3
+      updated: 3
+    phase: Completed
+    targetReleaseImage: registry.example.com/ocp-release/release:4.21.42-x86_64@sha256:2222222222222222222222222222222222222222222222222222222222222222
+  - baselineMirrorHash: '55555555555555555555555555555555'
+    baselineRolloutConfig: cfg-v1
+    blockers:
+    - Waiting for fresh NodePool and CAPI rollout completion
+    configRollout: true
+    group: compute
+    name: workers-compute-a
+    nodes:
+      ready: 3
+      total: 4
+      updated: 2
+    phase: Upgrading
+    scheduledStart: '2026-01-15T08:10:00Z'
+    startTime: '2026-01-15T08:15:00Z'
+    targetReleaseImage: registry.example.com/ocp-release/release:4.21.42-x86_64@sha256:2222222222222222222222222222222222222222222222222222222222222222
+  observedGeneration: 1
+  phase: UpgradingNodePools
+  startTime: '2026-01-15T08:01:00Z'
+  workerAdmission:
+    admittedAt: '2026-01-15T08:10:00Z'
+    clusterID: 00000000-0000-4000-8000-000000000002
+    hostedClusterUID: 00000000-0000-4000-8000-000000000004
+    hostedClusterUpgradeUID: 00000000-0000-4000-8000-000000000001
+    observedGeneration: 1
+    planRevision: '3333333333333333333333333333333333333333333333333333333333333333'
+    releaseRevision: '4444444444444444444444444444444444444444444444444444444444444444'

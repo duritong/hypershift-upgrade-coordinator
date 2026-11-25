@@ -76,6 +76,38 @@ spec:
                   If omitted or empty, the control plane upgrade starts immediately when prerequisites pass.
                 nullable: true
                 properties:
+                  imageContentSources:
+                    description: |-
+                      ImageContentSources optionally manages HostedCluster.spec.imageContentSources.
+                      Nil leaves HostedCluster.spec.imageContentSources unmanaged; an empty slice ([]ImageContentSource{})
+                      clears existing imageContentSources after locking worker NodePools.
+                    items:
+                      description: ImageContentSource specifies image mirrors that
+                        can be used by cluster nodes to pull content.
+                      properties:
+                        mirrors:
+                          description: Mirrors are one or more repositories that may
+                            also contain the same images.
+                          items:
+                            maxLength: 255
+                            minLength: 1
+                            type: string
+                          maxItems: 255
+                          type: array
+                          x-kubernetes-list-type: set
+                        source:
+                          description: Source is the repository that users refer to
+                            in image pull specifications.
+                          maxLength: 255
+                          minLength: 1
+                          type: string
+                      required:
+                      - source
+                      type: object
+                    maxItems: 255
+                    nullable: true
+                    type: array
+                    x-kubernetes-list-type: atomic
                   startAt:
                     description: |-
                       StartAt is an RFC3339 timestamp indicating the earliest time the control plane upgrade may begin.
@@ -92,12 +124,104 @@ spec:
                   Must match pattern: registry.domain.com/path:version-arch@sha256:digest
                 pattern: ^(\S+)/(\S+):([0-9]+\.[0-9]+\.[0-9]+-[a-zA-Z0-9_][a-zA-Z0-9_.-]*)@sha256:([a-fA-F0-9]{64})$
                 type: string
+              nodePoolConfigs:
+                description: |-
+                  NodePoolConfigs defines optional per-NodePool config/tuningConfig overrides
+                  when pools within the same schedule group require distinct configurations.
+                items:
+                  properties:
+                    config:
+                      description: Config overrides the group-level Config for this
+                        specific NodePool when non-nil.
+                      items:
+                        description: |-
+                          LocalObjectReference contains enough information to let you locate the
+                          referenced object inside the same namespace.
+                        properties:
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      maxItems: 10
+                      nullable: true
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    name:
+                      description: Name is the exact metadata.name of a NodePool belonging
+                        to this HostedCluster.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    tuningConfig:
+                      description: TuningConfig overrides the group-level TuningConfig
+                        for this specific NodePool when non-nil.
+                      items:
+                        description: |-
+                          LocalObjectReference contains enough information to let you locate the
+                          referenced object inside the same namespace.
+                        properties:
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      maxItems: 10
+                      nullable: true
+                      type: array
+                      x-kubernetes-list-type: atomic
+                  required:
+                  - name
+                  type: object
+                maxItems: 128
+                nullable: true
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               nodePoolGroups:
                 description: |-
                   NodePoolGroups lists the sequential rollout groups and their maintenance window start schedules.
                   First groups in this list upgrade first. Un-labeled NodePools belong to the "default" group.
                 items:
                   properties:
+                    config:
+                      description: |-
+                        Config optionally manages NodePool.spec.config for pools in this group
+                        unless overridden for a specific pool in spec.nodePoolConfigs.
+                        Referenced ConfigMaps must exist in the HostedCluster namespace and set immutable: true.
+                      items:
+                        description: |-
+                          LocalObjectReference contains enough information to let you locate the
+                          referenced object inside the same namespace.
+                        properties:
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      maxItems: 10
+                      nullable: true
+                      type: array
+                      x-kubernetes-list-type: atomic
                     name:
                       description: Name specifies the exact name of the NodePool group
                         (defined by label upgrade.huc.0xshift.dev/group on individual
@@ -112,6 +236,31 @@ spec:
                           2. The control plane upgrade has been fully completed and verified.
                       format: date-time
                       type: string
+                    tuningConfig:
+                      description: |-
+                        TuningConfig optionally manages NodePool.spec.tuningConfig for pools in this group
+                        unless overridden for a specific pool in spec.nodePoolConfigs.
+                        Referenced ConfigMaps must exist in the HostedCluster namespace and set immutable: true.
+                      items:
+                        description: |-
+                          LocalObjectReference contains enough information to let you locate the
+                          referenced object inside the same namespace.
+                        properties:
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      maxItems: 10
+                      nullable: true
+                      type: array
+                      x-kubernetes-list-type: atomic
                   required:
                   - name
                   type: object
@@ -187,6 +336,11 @@ spec:
                 - total
                 - updated
                 type: object
+              completedPlanHash:
+                description: CompletedPlanHash records the canonical SHA-256 plan
+                  digest certified at PhaseCompleted.
+                maxLength: 64
+                type: string
               completionTime:
                 description: CompletionTime is the time when the upgrade successfully
                   completed.
@@ -521,12 +675,28 @@ spec:
                   NodePool.
                 items:
                   properties:
+                    baselineMirrorHash:
+                      description: |-
+                        BaselineMirrorHash records the canonical HostedCluster imageContentSources digest
+                        corresponding to BaselineRolloutConfig before a mirror change is actuated.
+                      maxLength: 64
+                      type: string
+                    baselineRolloutConfig:
+                      description: |-
+                        BaselineRolloutConfig records hypershift.openshift.io/nodePoolCurrentRolloutConfig
+                        prior to actuating a rollout that must produce a new RolloutHashWithoutVersion.
+                      maxLength: 64
+                      type: string
                     blockers:
                       description: Blockers lists authoritative NodePool assessment
                         and orchestration blockers.
                       items:
                         type: string
                       type: array
+                    configRollout:
+                      description: ConfigRollout tracks whether this pool is actively
+                        rolling out a configuration change.
+                      type: boolean
                     drains:
                       description: Drains lists active CAPI Machine node drain or
                         volume-detach states for this NodePool.
@@ -668,6 +838,15 @@ spec:
                 description: PhaseBeforePause is the state to resume without restarting
                   active rollouts.
                 type: string
+              protectedConfigMaps:
+                description: |-
+                  ProtectedConfigMaps lists ConfigMap names in the HostedCluster namespace on which
+                  this coordinator may currently hold an in-use finalizer.
+                items:
+                  type: string
+                maxItems: 4096
+                type: array
+                x-kubernetes-list-type: set
               startTime:
                 description: StartTime is the time when the upgrade actually commenced.
                 format: date-time

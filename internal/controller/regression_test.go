@@ -86,6 +86,23 @@ func (c *regressionClient) Update(_ context.Context, obj client.Object, _ ...cli
 	return c.store(obj)
 }
 
+func (c *regressionClient) Patch(_ context.Context, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+	if _, downstream := obj.(*unstructured.Unstructured); downstream {
+		c.writes++
+	}
+	return c.store(obj)
+}
+
+func (c *regressionClient) Delete(_ context.Context, obj client.Object, _ ...client.DeleteOption) error {
+	for i, old := range c.objects {
+		if client.ObjectKeyFromObject(old) == client.ObjectKeyFromObject(obj) && reflect.TypeOf(old) == reflect.TypeOf(obj) && old.GetObjectKind().GroupVersionKind() == obj.GetObjectKind().GroupVersionKind() {
+			c.objects = append(c.objects[:i], c.objects[i+1:]...)
+			return nil
+		}
+	}
+	return fmt.Errorf("object not found: %s", obj.GetName())
+}
+
 func (c *regressionClient) Create(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
 	if obj.GetUID() == "" {
 		obj.SetUID(types.UID(obj.GetName() + "-uid"))

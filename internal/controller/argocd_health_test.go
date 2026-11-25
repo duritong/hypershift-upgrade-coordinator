@@ -141,6 +141,12 @@ var allSampleExpectations = []sampleExpectation{
 		wantArgoStatus:  "Progressing",
 		wantArgoMessage: "Waiting for Control Plane components to complete rollout to 4.21.42 (20/33 ready).",
 	},
+	{
+		file:            "16_config_and_idms_rollout.yaml",
+		wantPhase:       upgradev1alpha1.PhaseUpgradingNodePools,
+		wantArgoStatus:  "Progressing",
+		wantArgoMessage: "Worker NodePool upgrades actively rolling out.",
+	},
 }
 
 func extractGitOpsHealthLua(t *testing.T) string {
