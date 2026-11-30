@@ -454,6 +454,37 @@ func formatMachineDrainBlocker(d upgradev1alpha1.NodeDrainStatus, now time.Time)
 	return sanitizeDrainText(prefix, maxDrainConditionMessage)
 }
 
+func isWorkerRolloutSummaryContext(hcu *upgradev1alpha1.HostedClusterUpgrade) bool {
+	if hcu == nil {
+		return false
+	}
+	return hcu.Status.Phase == upgradev1alpha1.PhaseUpgradingNodePools ||
+		(hcu.Status.Phase == upgradev1alpha1.PhasePaused && (hcu.Status.PhaseBeforePause == upgradev1alpha1.PhaseUpgradingNodePools ||
+			(hcu.Status.PhaseBeforePause == upgradev1alpha1.PhaseBlocked && hcu.Status.PhaseBeforeBlock == upgradev1alpha1.PhaseUpgradingNodePools))) ||
+		(hcu.Status.Phase == upgradev1alpha1.PhaseBlocked && hcu.Status.PhaseBeforeBlock == upgradev1alpha1.PhaseUpgradingNodePools)
+}
+
+func clearStalePreActuationQuiescenceBlockers(hcu *upgradev1alpha1.HostedClusterUpgrade, now time.Time) {
+	if hcu == nil || isWorkerRolloutSummaryContext(hcu) || hcu.Status.Phase == upgradev1alpha1.PhasePaused {
+		return
+	}
+	for i := range hcu.Status.NodePoolStatuses {
+		st := &hcu.Status.NodePoolStatuses[i]
+		st.Drains = nil
+		st.Nodes.Draining = 0
+		st.Nodes.DrainBlocked = 0
+		if st.Phase == "Blocked" && st.StartTime == nil {
+			poolPhase := "WaitingForGroup"
+			if st.ScheduledStart != nil && now.Before(st.ScheduledStart.Time) {
+				poolPhase = "Scheduled"
+			}
+			st.Phase = poolPhase
+			st.Blockers = nil
+		}
+	}
+	hcu.Status.DrainDiagnostics = nil
+}
+
 // computeNodeBlockersSummary builds a bounded one-column summary for
 // `oc get hostedclusterupgrade` across CAPI Machine drains, blocked NodePools,
 // and HCCO drain log observations.
@@ -463,8 +494,7 @@ func computeNodeBlockersSummary(hcu *upgradev1alpha1.HostedClusterUpgrade, now t
 	}
 	switch hcu.Status.Phase {
 	case "", upgradev1alpha1.PhaseIdle, upgradev1alpha1.PhaseInstalling,
-		upgradev1alpha1.PhasePreflightChecks, upgradev1alpha1.PhasePendingSchedule,
-		upgradev1alpha1.PhaseUpgradingControlPlane, upgradev1alpha1.PhaseVerifyingControlPlane,
+		upgradev1alpha1.PhasePendingSchedule, upgradev1alpha1.PhaseVerifyingControlPlane,
 		upgradev1alpha1.PhaseCompleted:
 		return "None"
 	}
@@ -518,7 +548,7 @@ func computeNodeBlockersSummary(hcu *upgradev1alpha1.HostedClusterUpgrade, now t
 		}
 	case blockedPools > 0:
 		summary = fmt.Sprintf("%d/%d pools blocked", blockedPools, len(hcu.Status.NodePoolStatuses))
-	case hcu.Status.DrainDiagnostics != nil && len(hcu.Status.DrainDiagnostics.Messages) > 0:
+	case isWorkerRolloutSummaryContext(hcu) && hcu.Status.DrainDiagnostics != nil && len(hcu.Status.DrainDiagnostics.Messages) > 0:
 		n := len(hcu.Status.DrainDiagnostics.Messages)
 		if n == 1 {
 			summary = "Drain eviction failing"

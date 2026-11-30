@@ -323,3 +323,62 @@ func ResolveNodePoolDesiredConfig(spec HostedClusterUpgradeSpec, groupName, pool
 
 	return desiredConfig, desiredTuningConfig
 }
+
+// FormatShortReleaseImage shortens a release pullspec for `oc get` table output:
+//   - Tagged + digested ("quay.io/.../ocp-release:4.21.42-x86_64@sha256:22222222...") -> "4.21.42-x86_64@sha256:22222222"
+//   - Digest-only ("quay.io/.../ocp-release@sha256:22222222...") -> "ocp-release@sha256:22222222"
+//   - Tag-only ("quay.io/.../ocp-release:4.21.42-x86_64") -> "4.21.42-x86_64"
+func FormatShortReleaseImage(pullspec string) string {
+	s := strings.TrimSpace(pullspec)
+	if s == "" {
+		return ""
+	}
+	beforeAt, digest, hasDigest := strings.Cut(s, "@")
+	var shortDigest string
+	if hasDigest && digest != "" {
+		if algo, hex, ok := strings.Cut(digest, ":"); ok && len(hex) > 8 {
+			shortDigest = algo + ":" + hex[:8]
+		} else {
+			shortDigest = digest
+		}
+	}
+
+	lastSlash := strings.LastIndex(beforeAt, "/")
+	lastColon := strings.LastIndex(beforeAt, ":")
+	var base string
+	if lastColon > lastSlash {
+		// Has an explicit tag after any registry host:port
+		base = beforeAt[lastColon+1:]
+	} else if lastSlash != -1 {
+		base = beforeAt[lastSlash+1:]
+	} else {
+		base = beforeAt
+	}
+
+	const maxSummaryLen = 128
+	if shortDigest != "" {
+		if base != "" {
+			suffix := "@" + shortDigest
+			if len(base)+len(suffix) > maxSummaryLen {
+				keep := maxSummaryLen - len(suffix)
+				if keep <= 0 {
+					return truncateUTF8String(shortDigest, maxSummaryLen)
+				}
+				base = truncateUTF8String(base, keep)
+			}
+			return base + suffix
+		}
+		return truncateUTF8String(shortDigest, maxSummaryLen)
+	}
+	return truncateUTF8String(base, maxSummaryLen)
+}
+
+func truncateUTF8String(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	for maxBytes > 0 && (s[maxBytes]&0xC0) == 0x80 {
+		maxBytes--
+	}
+	return s[:maxBytes]
+}

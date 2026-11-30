@@ -316,3 +316,52 @@ func TestIsOCP422MigratorDeletesBug(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatShortReleaseImage(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		pullspec string
+		want     string
+	}{
+		{
+			"tagged and digested",
+			"quay.io/openshift-release-dev/ocp-release:4.21.42-x86_64@sha256:e2c70fca183e380c6121a1c847806f11e839482123277235a8579db472b9ccf2",
+			"4.21.42-x86_64@sha256:e2c70fca",
+		},
+		{
+			"registry with port and tag and digest",
+			"mirror.example.com:5000/openshift/release-images:4.20.0-aarch64@sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+			"4.20.0-aarch64@sha256:12345678",
+		},
+		{
+			"digest only with port",
+			"mirror.example.com:5000/openshift/release-images@sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+			"release-images@sha256:abcdef01",
+		},
+		{
+			"tag only",
+			"quay.io/openshift-release-dev/ocp-release:4.21.42-x86_64",
+			"4.21.42-x86_64",
+		},
+		{
+			"empty",
+			"",
+			"",
+		},
+		{
+			"128-char OCI tag bounded to MaxLength 128 while preserving short digest",
+			"quay.io/openshift-release-dev/ocp-release:4.21.0-0.nightly-" + strings.Repeat("x", 111) + "-x86_64@sha256:e2c70fca183e380c6121a1c847806f11e839482123277235a8579db472b9ccf2",
+			("4.21.0-0.nightly-" + strings.Repeat("x", 111) + "-x86_64")[:112] + "@sha256:e2c70fca",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := FormatShortReleaseImage(tc.pullspec)
+			if got != tc.want {
+				t.Fatalf("FormatShortReleaseImage(%q) = %q, want %q", tc.pullspec, got, tc.want)
+			}
+			if len(got) > 128 {
+				t.Fatalf("FormatShortReleaseImage(%q) length = %d, exceeds MaxLength 128", tc.pullspec, len(got))
+			}
+		})
+	}
+}

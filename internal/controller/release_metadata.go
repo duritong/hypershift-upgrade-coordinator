@@ -226,27 +226,63 @@ func releaseRegistryAuth(secret []byte, repository name.Repository) (authn.Authe
 	if cf.CredentialsStore != "" || len(cf.CredentialHelpers) != 0 {
 		return nil, fmt.Errorf("release pull secret must contain inline auths, not credential helpers")
 	}
-	candidates := []string{
-		repository.Name(),
-		repository.RegistryStr(),
-		"https://" + repository.Name(),
-		"https://" + repository.RegistryStr(),
-		"http://" + repository.Name(),
-		"http://" + repository.RegistryStr(),
-	}
-	for _, key := range candidates {
-		if key == name.DefaultRegistry {
-			key = authn.DefaultAuthKey
+	targetRepo := normalizeRegistryHostAlias(repository.Name())
+	authConfigs := cf.GetAuthConfigs()
+	bestKey, bestLen := "", 0
+	for rawKey, cfg := range authConfigs {
+		if cfg.Username == "" && cfg.Password == "" && cfg.Auth == "" && cfg.IdentityToken == "" && cfg.RegistryToken == "" {
+			continue
 		}
-		cfg, err := cf.GetAuthConfig(key)
-		if err != nil {
-			return nil, fmt.Errorf("cannot select release registry credentials")
+		normKey := normalizeAuthPrefix(rawKey)
+		if normKey == "" {
+			continue
 		}
-		if cfg.Username != "" || cfg.Password != "" || cfg.Auth != "" || cfg.IdentityToken != "" || cfg.RegistryToken != "" {
-			return authn.FromConfig(authn.AuthConfig{Username: cfg.Username, Password: cfg.Password, Auth: cfg.Auth, IdentityToken: cfg.IdentityToken, RegistryToken: cfg.RegistryToken}), nil
+		if targetRepo != normKey && !strings.HasPrefix(targetRepo, normKey+"/") {
+			continue
+		}
+		if len(normKey) > bestLen || (len(normKey) == bestLen && rawKey < bestKey) {
+			bestKey, bestLen = rawKey, len(normKey)
 		}
 	}
-	return authn.Anonymous, nil
+	if bestLen == 0 {
+		return authn.Anonymous, nil
+	}
+	cfg := authConfigs[bestKey]
+	return authn.FromConfig(authn.AuthConfig{
+		Username:      cfg.Username,
+		Password:      cfg.Password,
+		Auth:          cfg.Auth,
+		IdentityToken: cfg.IdentityToken,
+		RegistryToken: cfg.RegistryToken,
+	}), nil
+}
+
+func normalizeAuthPrefix(raw string) string {
+	s := strings.TrimSpace(raw)
+	hasScheme := strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://")
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	s = strings.TrimRight(s, "/")
+	// Only scheme-qualified, host-level API endpoints are legacy registry
+	// credentials. Bare /v1 and /v2 keys are repository or namespace scopes.
+	if hasScheme {
+		host, endpoint, hasPath := strings.Cut(s, "/")
+		if hasPath && (endpoint == "v1" || endpoint == "v2") {
+			s = host
+		}
+	}
+	return normalizeRegistryHostAlias(s)
+}
+
+func normalizeRegistryHostAlias(s string) string {
+	host, rest, hasPath := strings.Cut(s, "/")
+	if host == "index.docker.io" || host == "registry-1.docker.io" {
+		host = "docker.io"
+	}
+	if hasPath {
+		return host + "/" + rest
+	}
+	return host
 }
 
 func releaseTransportWithCABundle(base http.RoundTripper, caBundle []byte) (http.RoundTripper, error) {

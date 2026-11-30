@@ -38,6 +38,7 @@ To ensure platform stability, HUC verifies that worker nodes are **quiescent** b
 - **Definition of Quiescence:** A NodePool is quiescent when it is paused (`pausedUntil: "true"`) and is not currently executing in-flight version or configuration rollouts.
 - **Enforcement:** Before updating `HostedCluster.spec.release.image` (for both intermediate and target hops), HUC verifies that all associated NodePools are quiescent.
 - **Lock Acquisition:** HUC acquires coordinator-owned worker locks on all NodePools, recording the original user pause state so it can be restored upon rollout completion.
+- **Held Spec Edits:** A later NodePool generation under an owned pause lock requires current `AllMachinesReady` and `AllNodesHealthy` evidence; missing, stale, or unknown health conditions are not readiness. A held scale change can be assessed against the deployed CAPI population only with matching ownership and bootstrap evidence. Empty autoscaled pools and held zero-to-positive scale-ups additionally require authoritative zero-population proof; `NotFound` alone never proves quiescence.
 
 ---
 

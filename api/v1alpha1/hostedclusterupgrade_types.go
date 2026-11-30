@@ -244,6 +244,13 @@ type HostedClusterUpgradeStatus struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=128
 	NodeBlockersSummary string `json:"nodeBlockersSummary,omitempty"`
+
+	// TargetReleaseSummary formats spec.targetReleaseImage concisely for CLI table output
+	// (e.g. "4.21.42-x86_64@sha256:22222222"), keeping the human-readable tag and short digest
+	// while omitting registry/path noise; the full pullspec remains in `-o wide`.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	TargetReleaseSummary string `json:"targetReleaseSummary,omitempty"`
 	// CompletedPlanHash records the canonical SHA-256 plan digest certified at PhaseCompleted.
 	// +optional
 	// +kubebuilder:validation:MaxLength=64
@@ -514,7 +521,8 @@ type NodeDrainStatus struct {
 //+kubebuilder:printcolumn:name="Nodes-Updated",type="integer",JSONPath=".status.aggregatedNodeStatus.updated",description="Total worker nodes updated"
 //+kubebuilder:printcolumn:name="Nodes-Total",type="integer",JSONPath=".status.aggregatedNodeStatus.total",description="Total worker nodes in cluster"
 //+kubebuilder:printcolumn:name="Node-Blockers",type="string",JSONPath=".status.nodeBlockersSummary",description="Overview of blocked worker pools or node drains"
-//+kubebuilder:printcolumn:name="Target-Image",type="string",JSONPath=".spec.targetReleaseImage",description="Target OpenShift release image"
+//+kubebuilder:printcolumn:name="Target-Image",type="string",JSONPath=".status.targetReleaseSummary",description="Compact target release tag and short digest"
+//+kubebuilder:printcolumn:name="Target-Pullspec",type="string",priority=1,JSONPath=".spec.targetReleaseImage",description="Full target OpenShift release pullspec"
 //+kubebuilder:printcolumn:name="Status-Message",type="string",JSONPath=".status.message",description="Current status message"
 //+kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 

@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 
 	upgradev1alpha1 "github.com/duritong/hypershift-upgrade-coordinator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -60,6 +62,54 @@ func workerCondition(np *unstructured.Unstructured, typ, status string, generati
 	return false
 }
 
+func workerConditionObserved(np *unstructured.Unstructured, typ string, generation int64) bool {
+	conditions, _, _ := unstructured.NestedSlice(np.Object, "status", "conditions")
+	for _, item := range conditions {
+		c, ok := item.(map[string]interface{})
+		if !ok || c["type"] != typ {
+			continue
+		}
+		observed, found, _ := unstructured.NestedInt64(c, "observedGeneration")
+		return found && observed >= generation
+	}
+	return false
+}
+
+func describeMissingWorkerCondition(np *unstructured.Unstructured, typ, wantStatus string) string {
+	gen := np.GetGeneration()
+	pause, _, _ := unstructured.NestedString(np.Object, "spec", "pausedUntil")
+	annos := np.GetAnnotations()
+	lockOwner := annos[workerLockOwner]
+	lockGen := annos[workerLockGeneration]
+
+	conditions, _, _ := unstructured.NestedSlice(np.Object, "status", "conditions")
+	for _, item := range conditions {
+		c, ok := item.(map[string]interface{})
+		if !ok || c["type"] != typ {
+			continue
+		}
+		gotStatus, _ := c["status"].(string)
+		reason, _ := c["reason"].(string)
+		obsGen, found, _ := unstructured.NestedInt64(c, "observedGeneration")
+		if gotStatus != wantStatus {
+			if reason != "" {
+				return fmt.Sprintf("Waiting for NodePool condition %s=%s (currently %s, reason: %s)", typ, wantStatus, gotStatus, reason)
+			}
+			return fmt.Sprintf("Waiting for NodePool condition %s=%s (currently %s)", typ, wantStatus, gotStatus)
+		}
+		if !found || obsGen < gen {
+			if pause == "true" && lockOwner != "" {
+				return fmt.Sprintf("Waiting for NodePool condition %s=%s on generation %d (frozen at observedGeneration=%d while HUC lock spec.pausedUntil=\"true\" is set, lockBaseline=%q; HyperShift skips Ready/CAPI reconciliation while paused)", typ, wantStatus, gen, obsGen, lockGen)
+			}
+			if pause != "" && !strings.EqualFold(pause, "false") {
+				return fmt.Sprintf("Waiting for NodePool condition %s=%s on generation %d (frozen at observedGeneration=%d while spec.pausedUntil=%q pauses HyperShift CAPI reconciliation)", typ, wantStatus, gen, obsGen, pause)
+			}
+			return fmt.Sprintf("Waiting for NodePool condition %s=%s to observe generation %d (currently observedGeneration=%d)", typ, wantStatus, gen, obsGen)
+		}
+	}
+	return fmt.Sprintf("Waiting for NodePool condition %s=%s on generation %d (not yet reported)", typ, wantStatus, gen)
+}
+
 // assessWorkerQuiescence ignores only the coordinator's proven pause-only spec
 // write. Any subsequent generation change invalidates that proof. A lock write
 // cannot cancel work already delegated to CAPI/HCCO.
@@ -70,26 +120,135 @@ func (r *HostedClusterUpgradeReconciler) assessWorkerQuiescence(ctx context.Cont
 		return workerAssessment{}, err
 	}
 	pause, _, _ := unstructured.NestedString(np.Object, "spec", "pausedUntil")
-	baseline, err := strconv.ParseInt(np.GetAnnotations()[workerLockGeneration], 10, 64)
-	if owned && pause == "true" && err == nil && np.GetGeneration() >= baseline && np.GetGeneration() <= baseline+1 {
-		observed.SetGeneration(baseline)
-		// A held ConfigMap change is desired work, not necessarily delegated work.
-		// Ignore it only while the verified config snapshot is unchanged; assessWorker
-		// still proves the actual CAPI generation, bootstrap hash and population.
+	if owned && pause == "true" {
 		snapshot := np.GetAnnotations()[workerLockConfig]
-		if snapshot != "" && snapshot == np.GetAnnotations()[workerCurrentConfig] {
-			conditions, _, _ := unstructured.NestedSlice(observed.Object, "status", "conditions")
-			for _, item := range conditions {
-				condition, _ := item.(map[string]interface{})
-				if condition["type"] == "UpdatingConfig" {
-					condition["status"] = "False"
+		baseline, baselineErr := strconv.ParseInt(np.GetAnnotations()[workerLockGeneration], 10, 64)
+		switch {
+		case baselineErr == nil && np.GetGeneration() >= baseline && np.GetGeneration() <= baseline+1:
+			observed.SetGeneration(baseline)
+			// A held ConfigMap change is desired work, not necessarily delegated work.
+			// Ignore it only while the verified config snapshot is unchanged; assessWorker
+			// still proves the actual CAPI generation, bootstrap hash and population.
+			if snapshot != "" && snapshot == np.GetAnnotations()[workerCurrentConfig] {
+				setObservedCondition(observed, "UpdatingConfig", "False", baseline)
+			}
+		case baselineErr == nil && np.GetGeneration() > baseline+1:
+			// NodePool.spec was modified while held by HUC's pause lock (gen > baseline+1).
+			// Require HyperShift's pre-pause signalConditions to have observed the latest
+			// generation with UpdatingVersion=False and no unready/draining Machines before
+			// trusting the baseline Ready proof.
+			gen := np.GetGeneration()
+			heldConfigOK := workerCondition(np, "UpdatingConfig", "False", gen) ||
+				(snapshot != "" && snapshot == np.GetAnnotations()[workerCurrentConfig] && workerConditionObserved(np, "UpdatingConfig", gen))
+			if workerCondition(np, "UpdatingVersion", "False", gen) &&
+				heldConfigOK &&
+				r.pausedWorkerHealth(ctx, np, hcu.Name, snapshot) &&
+				workerCondition(np, "Ready", "True", baseline) {
+				setObservedCondition(observed, "Ready", "True", gen)
+				if snapshot != "" && snapshot == np.GetAnnotations()[workerCurrentConfig] {
+					setObservedCondition(observed, "UpdatingConfig", "False", gen)
+					r.alignHeldLockedReplicas(ctx, observed, hcu.Name, snapshot)
 				}
 			}
-			_ = unstructured.SetNestedSlice(observed.Object, conditions, "status", "conditions")
+		case baselineErr != nil:
+			// Pre-existing baselineless HUC lock: recover once pre-pause signalConditions
+			// positively prove all machines/nodes healthy (including 0-replica AsExpected)
+			// and non-updating on current generation.
+			gen := np.GetGeneration()
+			if workerCondition(np, "UpdatingVersion", "False", gen) &&
+				workerCondition(np, "UpdatingConfig", "False", gen) &&
+				r.pausedWorkerHealth(ctx, np, hcu.Name, "") &&
+				workerCondition(np, "Ready", "True", 1) {
+				setObservedCondition(observed, "Ready", "True", gen)
+			}
 		}
 	}
 	image, _, _ := unstructured.NestedString(np.Object, "spec", "release", "image")
 	return r.assessWorker(ctx, observed, hcu.Name, image)
+}
+
+// A zero-population proof is needed only for fresh absence conditions, not for
+// ordinary healthy pools or the coordinator's own pause-only generation bump.
+func (r *HostedClusterUpgradeReconciler) pausedWorkerHealth(ctx context.Context, np *unstructured.Unstructured, clusterName, snapshot string) bool {
+	if workerMachinesAndNodesHealthyForPause(np, np.GetGeneration(), false) {
+		return true
+	}
+	if !workerMachinesAndNodesHealthyForPause(np, np.GetGeneration(), true) {
+		return false
+	}
+	observed := np.DeepCopy()
+	if snapshot != "" && snapshot == np.GetAnnotations()[workerCurrentConfig] {
+		r.alignHeldLockedReplicas(ctx, observed, clusterName, snapshot)
+	}
+	setObservedCondition(observed, "Ready", "True", np.GetGeneration())
+	image, _, _ := unstructured.NestedString(np.Object, "spec", "release", "image")
+	a, err := r.assessWorker(ctx, observed, clusterName, image)
+	return err == nil && a.complete && a.total == 0
+}
+
+func setObservedCondition(observed *unstructured.Unstructured, typ, status string, obsGen int64) {
+	conditions, _, _ := unstructured.NestedSlice(observed.Object, "status", "conditions")
+	for _, item := range conditions {
+		if c, ok := item.(map[string]interface{}); ok && c["type"] == typ {
+			c["status"] = status
+			c["observedGeneration"] = obsGen
+		}
+	}
+	_ = unstructured.SetNestedSlice(observed.Object, conditions, "status", "conditions")
+}
+
+// workerMachinesAndNodesHealthyForPause verifies AllMachinesReady and AllNodesHealthy at gen.
+// NotFound requires an independently proven empty CAPI population, not NP counters.
+func workerMachinesAndNodesHealthyForPause(np *unstructured.Unstructured, gen int64, zeroHealthy bool) bool {
+	conditions, _, _ := unstructured.NestedSlice(np.Object, "status", "conditions")
+	for _, wantType := range []string{"AllMachinesReady", "AllNodesHealthy"} {
+		foundType := false
+		for _, item := range conditions {
+			c, ok := item.(map[string]interface{})
+			if !ok || c["type"] != wantType {
+				continue
+			}
+			foundType = true
+			obsGen, foundObs, _ := unstructured.NestedInt64(c, "observedGeneration")
+			if !foundObs || obsGen < gen {
+				return false
+			}
+			status, _ := c["status"].(string)
+			reason, _ := c["reason"].(string)
+			if status == "True" || (zeroHealthy && status == "False" && (reason == "AsExpected" || reason == "NotFound")) {
+				break
+			}
+			return false
+		}
+		if !foundType {
+			return false
+		}
+	}
+	return true
+}
+
+// alignHeldLockedReplicas aligns observed.spec.replicas with the paused CAPI workload
+// ONLY when CAPI's deployed bootstrap still matches the locked config snapshot, proving
+// HyperShift has held the scale change behind HUC's pause lock rather than running an external rollout.
+func (r *HostedClusterUpgradeReconciler) alignHeldLockedReplicas(ctx context.Context, observed *unstructured.Unstructured, clusterName, snapshot string) {
+	strategy, _, _ := unstructured.NestedString(observed.Object, "spec", "management", "upgradeType")
+	backing := &unstructured.Unstructured{}
+	backing.SetGroupVersionKind(gvkMachineDeployment)
+	if strategy == "InPlace" {
+		backing.SetGroupVersionKind(gvkMachineSet)
+	} else if strategy != "Replace" {
+		return
+	}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: WorkerControlPlaneNamespace(observed.GetNamespace(), clusterName), Name: observed.GetName()}, backing); err != nil {
+		return
+	}
+	bootstrap, _, _ := unstructured.NestedString(backing.Object, "spec", "template", "spec", "bootstrap", "dataSecretName")
+	if bootstrap != "user-data-"+observed.GetName()+"-"+snapshot {
+		return
+	}
+	if desired, found, _ := unstructured.NestedInt64(backing.Object, "spec", "replicas"); found && desired >= 0 {
+		_ = unstructured.SetNestedField(observed.Object, desired, "spec", "replicas")
+	}
 }
 
 // WorkerPrerequisite must be called immediately before a new control-plane
@@ -116,6 +275,234 @@ func (r *HostedClusterUpgradeReconciler) WorkerPrerequisite(ctx context.Context,
 		}
 	}
 	return nil
+}
+
+// reconcileWorkerQuiescenceGate evaluates worker quiescence for control-plane gates and
+// populates HostedClusterUpgrade status (NodePoolStatuses, AggregatedNodeStatus, DrainDiagnostics)
+// whenever any NodePool is not positively quiescent so operators see exact stuck-node details
+// in `oc get hostedclusterupgrade` instead of log-only reconcile errors.
+func (r *HostedClusterUpgradeReconciler) reconcileWorkerQuiescenceGate(ctx context.Context, hcu *upgradev1alpha1.HostedClusterUpgrade) (bool, bool, string, error) {
+	pools, err := r.listClusterNodePools(ctx, hcu.Namespace, hcu.Name)
+	if err != nil {
+		return false, false, "", err
+	}
+	groupRank, groupSchedules := nodePoolGroupOrder(hcu.Spec)
+	now := r.now()
+	prevByName := make(map[string]upgradev1alpha1.NodePoolUpgradeStatus, len(hcu.Status.NodePoolStatuses))
+	for _, prev := range hcu.Status.NodePoolStatuses {
+		prevByName[prev.Name] = prev
+	}
+
+	var totalSum, updatedSum, readySum int32
+	allQuiescent := true
+	hardBlocked := false
+	var firstSummary, firstTerminalSummary string
+	nonQuiescentCount := 0
+	statuses := make([]upgradev1alpha1.NodePoolUpgradeStatus, 0, len(pools.Items))
+
+	for i := range pools.Items {
+		np := &pools.Items[i]
+		grpName := nodePoolGroupName(np)
+		var schedStart *metav1.Time
+		if s := groupSchedules[grpName]; s != nil {
+			cp := *s
+			schedStart = &cp
+		}
+		prev := prevByName[np.GetName()]
+		ongoing := prev.Phase != "Completed" && (prev.StartTime != nil || prev.Phase == "Upgrading")
+		targetImg := hcu.Spec.TargetReleaseImage
+		var prevStart *metav1.Time
+		if ongoing {
+			prevStart = prev.StartTime
+			if prev.TargetReleaseImage != "" {
+				targetImg = prev.TargetReleaseImage
+			}
+		}
+		blockedPhase := "Blocked"
+		if ongoing && prevStart == nil {
+			// Upgrading itself is the durable pre-actuation ownership marker.
+			blockedPhase = "Upgrading"
+		}
+
+		if _, _, pauseErr := nodePoolPause(np, hcu); pauseErr != nil {
+			allQuiescent = false
+			hardBlocked = true
+			nonQuiescentCount++
+			detail := sanitizeDrainText(pauseErr.Error(), 384)
+			if firstTerminalSummary == "" {
+				firstTerminalSummary = fmt.Sprintf("NodePool %q: %s", np.GetName(), detail)
+			}
+			statuses = append(statuses, upgradev1alpha1.NodePoolUpgradeStatus{
+				Name:                  np.GetName(),
+				Group:                 grpName,
+				TargetReleaseImage:    targetImg,
+				StartTime:             prevStart,
+				ScheduledStart:        schedStart,
+				Phase:                 blockedPhase,
+				BaselineRolloutConfig: prev.BaselineRolloutConfig,
+				BaselineMirrorHash:    prev.BaselineMirrorHash,
+				ConfigRollout:         prev.ConfigRollout,
+				Blockers:              []string{detail},
+			})
+			continue
+		}
+		if platErr := workerPlatformSupported(np); platErr != nil {
+			allQuiescent = false
+			hardBlocked = true
+			nonQuiescentCount++
+			detail := sanitizeDrainText(platErr.Error(), 384)
+			if firstTerminalSummary == "" {
+				firstTerminalSummary = fmt.Sprintf("NodePool %q: %s", np.GetName(), detail)
+			}
+			statuses = append(statuses, upgradev1alpha1.NodePoolUpgradeStatus{
+				Name:                  np.GetName(),
+				Group:                 grpName,
+				TargetReleaseImage:    targetImg,
+				StartTime:             prevStart,
+				ScheduledStart:        schedStart,
+				Phase:                 blockedPhase,
+				BaselineRolloutConfig: prev.BaselineRolloutConfig,
+				BaselineMirrorHash:    prev.BaselineMirrorHash,
+				ConfigRollout:         prev.ConfigRollout,
+				Blockers:              []string{detail},
+			})
+			continue
+		}
+
+		q, err := r.assessWorkerQuiescence(ctx, hcu, np)
+		if err != nil {
+			return false, false, "", err
+		}
+		planAssess, planErr := r.assessWorkerForPlan(ctx, hcu, np)
+		nodes := upgradev1alpha1.NodeStatusSummary{Total: q.total, Updated: q.updated, Ready: q.ready}
+		if planErr == nil {
+			nodes = upgradev1alpha1.NodeStatusSummary{Total: planAssess.total, Updated: planAssess.updated, Ready: planAssess.ready}
+		}
+		planComplete := planErr == nil && planAssess.complete
+		totalSum += nodes.Total
+		updatedSum += nodes.Updated
+		readySum += nodes.Ready
+
+		if !q.complete {
+			allQuiescent = false
+			if q.failed {
+				hardBlocked = true
+			}
+			nonQuiescentCount++
+			detail := sanitizeDrainText(q.reason, 384)
+			if firstSummary == "" {
+				firstSummary = fmt.Sprintf("NodePool %q (%d/%d ready): %s", np.GetName(), q.ready, q.total, detail)
+			}
+			if q.failed && firstTerminalSummary == "" {
+				firstTerminalSummary = fmt.Sprintf("NodePool %q (%d/%d ready): %s", np.GetName(), q.ready, q.total, detail)
+			}
+			statuses = append(statuses, upgradev1alpha1.NodePoolUpgradeStatus{
+				StartTime:             prevStart,
+				Name:                  np.GetName(),
+				Group:                 grpName,
+				TargetReleaseImage:    targetImg,
+				ScheduledStart:        schedStart,
+				Phase:                 blockedPhase,
+				BaselineRolloutConfig: prev.BaselineRolloutConfig,
+				BaselineMirrorHash:    prev.BaselineMirrorHash,
+				ConfigRollout:         prev.ConfigRollout,
+				Nodes:                 nodes,
+				Blockers:              []string{detail},
+			})
+			continue
+		}
+
+		poolPhase := "WaitingForGroup"
+		if planComplete {
+			poolPhase = "Completed"
+		} else if ongoing {
+			poolPhase = "Upgrading"
+		} else if schedStart != nil && now.Before(schedStart.Time) {
+			poolPhase = "Scheduled"
+		}
+		if planComplete {
+			targetImg, prevStart = hcu.Spec.TargetReleaseImage, nil
+		}
+		statuses = append(statuses, upgradev1alpha1.NodePoolUpgradeStatus{
+			Name:                  np.GetName(),
+			Group:                 grpName,
+			TargetReleaseImage:    targetImg,
+			StartTime:             prevStart,
+			ScheduledStart:        schedStart,
+			Phase:                 poolPhase,
+			BaselineRolloutConfig: prev.BaselineRolloutConfig,
+			BaselineMirrorHash:    prev.BaselineMirrorHash,
+			ConfigRollout:         prev.ConfigRollout,
+			Nodes:                 nodes,
+		})
+	}
+
+	if allQuiescent {
+		// Refresh existing statuses identically to the mixed-pool path, but do not
+		// enroll untouched pools during a no-op preflight.
+		byName := make(map[string]upgradev1alpha1.NodePoolUpgradeStatus, len(statuses))
+		for _, st := range statuses {
+			byName[st.Name] = st
+		}
+		for i := range hcu.Status.NodePoolStatuses {
+			if st, ok := byName[hcu.Status.NodePoolStatuses[i].Name]; ok {
+				hcu.Status.NodePoolStatuses[i] = st
+			}
+		}
+		hcu.Status.DrainDiagnostics = nil
+		hcu.Status.AggregatedNodeStatus = upgradev1alpha1.NodeStatusSummary{Total: totalSum, Updated: updatedSum, Ready: readySum}
+		return true, false, "", nil
+	}
+
+	rankOf := func(group string) int {
+		if rank, ok := groupRank[group]; ok {
+			return rank
+		}
+		return len(groupRank)
+	}
+	sort.SliceStable(statuses, func(i, j int) bool {
+		ri, rj := rankOf(statuses[i].Group), rankOf(statuses[j].Group)
+		if ri != rj {
+			return ri < rj
+		}
+		if statuses[i].Group != statuses[j].Group {
+			return statuses[i].Group < statuses[j].Group
+		}
+		return statuses[i].Name < statuses[j].Name
+	})
+
+	machineDrains := r.collectClusterMachineDrains(ctx, hcu)
+	var drainingSum, drainBlockedSum int32
+	for i := range statuses {
+		drains := machineDrains[statuses[i].Name]
+		dCount, bCount := drainCounts(drains)
+		statuses[i].Drains = drains
+		statuses[i].Nodes.Draining = dCount
+		statuses[i].Nodes.DrainBlocked = bCount
+		drainingSum += dCount
+		drainBlockedSum += bCount
+		for _, d := range drains {
+			if d.Blocked {
+				statuses[i].Blockers = append(statuses[i].Blockers, formatMachineDrainBlocker(d, now))
+			}
+		}
+	}
+	hcu.Status.NodePoolStatuses = statuses
+	hcu.Status.AggregatedNodeStatus = upgradev1alpha1.NodeStatusSummary{
+		Total:        totalSum,
+		Updated:      updatedSum,
+		Ready:        readySum,
+		Draining:     drainingSum,
+		DrainBlocked: drainBlockedSum,
+	}
+	r.refreshDrainDiagnostics(ctx, hcu)
+	if firstTerminalSummary != "" {
+		firstSummary = firstTerminalSummary
+	}
+	if nonQuiescentCount > 1 {
+		firstSummary = fmt.Sprintf("%s (+%d other NodePool(s))", firstSummary, nonQuiescentCount-1)
+	}
+	return false, hardBlocked, firstSummary, nil
 }
 
 func (r *HostedClusterUpgradeReconciler) acquireWorkerLock(ctx context.Context, hcu *upgradev1alpha1.HostedClusterUpgrade, hc *unstructured.Unstructured, np *unstructured.Unstructured, pause *string) error {
@@ -180,9 +567,54 @@ func (r *HostedClusterUpgradeReconciler) workerLockSourceFence(ctx context.Conte
 type workerAssessment struct {
 	total, updated, ready int32
 	complete              bool
+	failed                bool
 	reason                string
 	configUpdated         int32
 	rolloutTarget         string
+}
+
+func cleanConditionDetail(msg string) string {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(msg), "\r\n", "\n")
+	cleaned = strings.ReplaceAll(cleaned, "\n", "; ")
+	return sanitizeDrainText(cleaned, 280)
+}
+
+func summarizeNodePoolActivityDetail(conditions []interface{}, desired int64) string {
+	var parts []string
+	for _, item := range conditions {
+		c, _ := item.(map[string]interface{})
+		typ, _ := c["type"].(string)
+		status, _ := c["status"].(string)
+		reason, _ := c["reason"].(string)
+		rawMsg, _ := c["message"].(string)
+		msg := cleanConditionDetail(rawMsg)
+		switch {
+		case desired > 0 && (typ == "AllMachinesReady" || typ == "AllNodesHealthy") && status == "False" && reason != "AsExpected":
+			if msg != "" && reason != "" {
+				parts = append(parts, fmt.Sprintf("%s=False (%s: %s)", typ, reason, msg))
+			} else if msg != "" {
+				parts = append(parts, fmt.Sprintf("%s=False (%s)", typ, msg))
+			} else if reason != "" {
+				parts = append(parts, fmt.Sprintf("%s=False (%s)", typ, reason))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s=False", typ))
+			}
+		case strings.HasPrefix(typ, "Updating") && status == "True":
+			if msg != "" {
+				parts = append(parts, fmt.Sprintf("%s=True (%s)", typ, msg))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s=True", typ))
+			}
+		}
+	}
+	return sanitizeDrainText(strings.Join(parts, "; "), 320)
+}
+
+func withActivityDetail(base, detail string) string {
+	if detail == "" {
+		return base
+	}
+	return sanitizeDrainText(base+"; "+detail, 420)
 }
 
 // assessWorkerForPlan adds configuration intent to the underlying quiescence
@@ -254,21 +686,44 @@ func (r *HostedClusterUpgradeReconciler) assessWorker(ctx context.Context, np *u
 	// Capture them now, then compute CAPI population/progress before returning.
 	conditions, _, _ := unstructured.NestedSlice(np.Object, "status", "conditions")
 	var condReason string
+	var condFailed bool
 	for _, item := range conditions {
 		c, _ := item.(map[string]interface{})
 		typ, _ := c["type"].(string)
 		status, _ := c["status"].(string)
 		reason, _ := c["reason"].(string)
-		message, _ := c["message"].(string)
+		rawMsg, _ := c["message"].(string)
+		message := cleanConditionDetail(rawMsg)
+		withMsg := func(prefix string) string {
+			if message != "" {
+				return prefix + ": " + message
+			}
+			if reason != "" {
+				return prefix + " (" + reason + ")"
+			}
+			return prefix
+		}
 		switch {
 		case (typ == "UpdatingConfig" || typ == "UpdatingVersion") && reason == "InplaceUpgradeFailed":
-			condReason = "InPlace worker rollout failed: " + message
+			condReason, condFailed = withMsg("InPlace worker rollout failed"), true
 		case typ == "ValidMachineConfig" && status == "False":
-			condReason = "Invalid NodePool config: " + message
+			condReason, condFailed = withMsg("Invalid NodePool config"), true
 		case typ == "ValidTuningConfig" && status == "False":
-			condReason = "Invalid NodePool tuningConfig: " + message
+			condReason, condFailed = withMsg("Invalid NodePool tuningConfig"), true
+		case typ == "ValidReleaseImage" && status == "False":
+			condReason, condFailed = withMsg("Invalid NodePool release image"), true
+		case typ == "ValidPlatformImage" && status == "False":
+			condReason, condFailed = withMsg("Invalid NodePool platform image"), true
+		case typ == "ValidArchPlatform" && status == "False":
+			condReason, condFailed = withMsg("Invalid NodePool architecture/platform"), true
+		case (typ == "ValidationSucceeded" || typ == "ValidPlatformConfig") && status == "False":
+			condReason, condFailed = withMsg("Invalid NodePool platform configuration"), true
+		case typ == "AutoscalingEnabled" && status == "False" && reason != "" && reason != "AsExpected":
+			condReason, condFailed = withMsg("Invalid NodePool autoscaling configuration"), true
+		case typ == "AllMachinesReady" && status == "False" && reason == "InfrastructureFailure":
+			condReason, condFailed = withMsg("NodePool machine infrastructure failure"), true
 		case typ == "performance.operator.openshift.io/Degraded" && status == "True":
-			condReason = "NodePool performance profile degraded: " + message
+			condReason, condFailed = withMsg("NodePool performance profile degraded"), true
 		default:
 			continue
 		}
@@ -290,16 +745,16 @@ func (r *HostedClusterUpgradeReconciler) assessWorker(ctx context.Context, np *u
 		backing.SetGroupVersionKind(gvkMachineSet)
 	} else if strategy != "Replace" {
 		if condReason != "" {
-			a.reason = condReason
+			a.reason, a.failed = condReason, condFailed
 		} else {
-			a.reason = "Unsupported or missing worker upgrade strategy"
+			a.reason, a.failed = "Unsupported or missing worker upgrade strategy", true
 		}
 		return a, nil
 	}
 	err := r.Get(ctx, client.ObjectKey{Namespace: WorkerControlPlaneNamespace(np.GetNamespace(), clusterName), Name: np.GetName()}, backing)
 	if apierrors.IsNotFound(err) {
 		if condReason != "" {
-			a.reason = condReason
+			a.reason, a.failed = condReason, condFailed
 		} else {
 			a.reason = "Waiting for authoritative CAPI " + backing.GetKind()
 		}
@@ -310,7 +765,7 @@ func (r *HostedClusterUpgradeReconciler) assessWorker(ctx context.Context, np *u
 	}
 	if backing.GetAnnotations()[workerPoolAnnotation] != client.ObjectKeyFromObject(np).String() || !backing.GetDeletionTimestamp().IsZero() {
 		if condReason != "" {
-			a.reason = condReason
+			a.reason, a.failed = condReason, condFailed
 		} else {
 			a.reason = "CAPI worker ownership mismatch or deletion in progress"
 		}
@@ -320,10 +775,13 @@ func (r *HostedClusterUpgradeReconciler) assessWorker(ctx context.Context, np *u
 	desired, found, _ := unstructured.NestedInt64(backing.Object, "spec", "replicas")
 	if !found || desired < 0 {
 		if condReason != "" {
-			a.reason = condReason
+			a.reason, a.failed = condReason, condFailed
+		} else {
+			a.reason = fmt.Sprintf("Waiting for CAPI %s %s spec.replicas initialization", backing.GetKind(), backing.GetName())
 		}
 		return a, nil
 	}
+	activityDetail := summarizeNodePoolActivityDetail(conditions, desired)
 	if int32(desired) > a.total {
 		a.total = int32(desired)
 	}
@@ -361,7 +819,9 @@ func (r *HostedClusterUpgradeReconciler) assessWorker(ctx context.Context, np *u
 			u, _, _ := unstructured.NestedInt64(v, "unreadyNodeCount")
 			if r != 0 || u != 0 {
 				if condReason != "" {
-					a.reason = condReason
+					a.reason, a.failed = condReason, condFailed
+				} else {
+					a.reason = fmt.Sprintf("Waiting for scaled-to-zero NodePool %s to drain remaining nodes (ready: %d, unready: %d)", np.GetName(), r, u)
 				}
 				return a, nil
 			}
@@ -387,6 +847,24 @@ func (r *HostedClusterUpgradeReconciler) assessWorker(ctx context.Context, np *u
 			var currentMS *unstructured.Unstructured
 			var olderSet string
 			for _, ms := range childSets {
+				if desired == 0 {
+					observed, found, _ := unstructured.NestedInt64(ms.Object, "status", "observedGeneration")
+					if !found || observed < ms.GetGeneration() || !ms.GetDeletionTimestamp().IsZero() {
+						a.reason = "Waiting for current empty child MachineSet observations"
+						return a, nil
+					}
+					for _, field := range []string{"replicas", "readyReplicas", "availableReplicas"} {
+						count, _, err := unstructured.NestedInt64(ms.Object, "status", field)
+						if err != nil || count != 0 {
+							a.reason = "Waiting for empty child MachineSet population"
+							return a, nil
+						}
+					}
+					if count, found, _ := unstructured.NestedInt64(ms.Object, "spec", "replicas"); !found || count != 0 {
+						a.reason = "Waiting for child MachineSet scale-down intent"
+						return a, nil
+					}
+				}
 				rev := ms.GetAnnotations()[workerDeploymentRevision]
 				if currentRev != "" && rev == currentRev {
 					currentMS = ms
@@ -418,58 +896,65 @@ func (r *HostedClusterUpgradeReconciler) assessWorker(ctx context.Context, np *u
 				}
 			}
 			if condReason != "" {
-				a.reason = condReason
+				a.reason, a.failed = condReason, condFailed
 				return a, nil
 			}
 			if olderSet != "" {
-				a.reason = olderSet
+				a.reason = withActivityDetail(olderSet, activityDetail)
 				return a, nil
 			}
 			if desired > 0 {
 				if currentMS == nil {
-					a.reason = fmt.Sprintf("Waiting for child MachineSet with current revision %s to be created", currentRev)
+					a.reason = withActivityDetail(fmt.Sprintf("Waiting for child MachineSet with current revision %s to be created", currentRev), activityDetail)
 					return a, nil
 				}
 				obsGen, found, _ := unstructured.NestedInt64(currentMS.Object, "status", "observedGeneration")
 				if !found || obsGen < currentMS.GetGeneration() {
-					a.reason = fmt.Sprintf("Child MachineSet %s has not observed its current generation", currentMS.GetName())
+					a.reason = withActivityDetail(fmt.Sprintf("Child MachineSet %s has not observed its current generation", currentMS.GetName()), activityDetail)
 					return a, nil
 				}
 				avail, _, _ := unstructured.NestedInt64(currentMS.Object, "status", "availableReplicas")
 				rep, _, _ := unstructured.NestedInt64(currentMS.Object, "status", "replicas")
 				readyRep, _, _ := unstructured.NestedInt64(currentMS.Object, "status", "readyReplicas")
 				if avail != desired || rep != desired || readyRep != desired {
-					a.reason = fmt.Sprintf("Child MachineSet %s not fully ready (available: %d, desired: %d)", currentMS.GetName(), avail, desired)
+					a.reason = withActivityDetail(fmt.Sprintf("Child MachineSet %s not fully ready (available: %d, ready: %d, replicas: %d, desired: %d)", currentMS.GetName(), avail, readyRep, rep, desired), activityDetail)
 					return a, nil
 				}
 			}
 		}
 		value, found, err := unstructured.NestedInt64(backing.Object, "status", "updatedReplicas")
 		if err != nil || (!found && desired != 0) || value != desired {
+			a.reason = withActivityDetail(fmt.Sprintf("Waiting for CAPI MachineDeployment %s updatedReplicas (%d/%d)", backing.GetName(), value, desired), activityDetail)
 			return a, nil
 		}
 	}
 	if condReason != "" {
-		a.reason = condReason
+		a.reason, a.failed = condReason, condFailed
 		return a, nil
 	}
 	if strategy == "InPlace" {
 		if msg := backing.GetAnnotations()[workerInPlaceUpgradeFalse]; msg != "" {
-			a.reason = "InPlace worker rollout degraded: " + msg
+			a.reason, a.failed = "InPlace worker rollout degraded: "+cleanConditionDetail(msg), true
 			return a, nil
 		}
 	}
 	if replicas, found, _ := unstructured.NestedInt64(np.Object, "spec", "replicas"); found && replicas != desired {
+		a.reason = withActivityDetail(fmt.Sprintf("Waiting for NodePool spec.replicas (%d) to propagate to CAPI %s (currently %d)", replicas, backing.GetKind(), desired), activityDetail)
 		return a, nil
 	}
 	observed, found, _ := unstructured.NestedInt64(backing.Object, "status", "observedGeneration")
 	if !found || observed < backing.GetGeneration() {
+		a.reason = withActivityDetail(fmt.Sprintf("Waiting for CAPI %s %s to observe generation %d (observed: %d)", backing.GetKind(), backing.GetName(), backing.GetGeneration(), observed), activityDetail)
 		return a, nil
 	}
+	repCount, _, _ := unstructured.NestedInt64(backing.Object, "status", "replicas")
+	readyCount, _, _ := unstructured.NestedInt64(backing.Object, "status", "readyReplicas")
+	availCount, _, _ := unstructured.NestedInt64(backing.Object, "status", "availableReplicas")
 	for _, field := range []string{"replicas", "readyReplicas", "availableReplicas"} {
 		// CAPI's scalar v1beta1 zero counts are omitted from JSON.
 		value, found, err := unstructured.NestedInt64(backing.Object, "status", field)
 		if err != nil || (!found && desired != 0) || value != desired {
+			a.reason = withActivityDetail(fmt.Sprintf("Waiting for CAPI %s %s nodes (replicas: %d/%d, ready: %d/%d, available: %d/%d)", backing.GetKind(), backing.GetName(), repCount, desired, readyCount, desired, availCount, desired), activityDetail)
 			return a, nil
 		}
 	}
@@ -478,15 +963,29 @@ func (r *HostedClusterUpgradeReconciler) assessWorker(ctx context.Context, np *u
 		for _, field := range fields {
 			value, found, _ := unstructured.NestedInt64(native, field)
 			if !found || value != desired {
+				a.reason = withActivityDetail(fmt.Sprintf("Waiting for CAPI %s %s v1beta2 %s (%d/%d)", backing.GetKind(), backing.GetName(), field, value, desired), activityDetail)
 				return a, nil
 			}
 		}
 	}
 	if targetErr != nil || specImage != image || version != target {
+		if specImage != image {
+			a.reason = withActivityDetail("Waiting for NodePool target release actuation", activityDetail)
+		} else {
+			a.reason = withActivityDetail(fmt.Sprintf("Waiting for NodePool version %s (current: %s)", target, version), activityDetail)
+		}
 		return a, nil
 	}
-	for typ, status := range map[string]string{"Ready": "True", "UpdatingVersion": "False", "UpdatingConfig": "False"} {
-		if !workerCondition(np, typ, status, np.GetGeneration()) {
+	for _, item := range conditions {
+		c, _ := item.(map[string]interface{})
+		if strings.HasPrefix(fmt.Sprint(c["type"]), "Updating") && c["status"] == "True" {
+			a.reason = withActivityDetail("NodePool rollout actively in progress", activityDetail)
+			return a, nil
+		}
+	}
+	for _, req := range []struct{ typ, status string }{{"Ready", "True"}, {"UpdatingVersion", "False"}, {"UpdatingConfig", "False"}} {
+		if !workerCondition(np, req.typ, req.status, np.GetGeneration()) {
+			a.reason = withActivityDetail(describeMissingWorkerCondition(np, req.typ, req.status), activityDetail)
 			return a, nil
 		}
 	}
@@ -524,12 +1023,6 @@ func (r *HostedClusterUpgradeReconciler) assessWorker(ctx context.Context, np *u
 			return a, nil
 		}
 	}
-	for _, item := range conditions {
-		c, _ := item.(map[string]interface{})
-		if strings.HasPrefix(fmt.Sprint(c["type"]), "Updating") && c["status"] == "True" {
-			return a, nil
-		}
-	}
 	if targetRollout := backing.GetAnnotations()[workerTargetRolloutConfig]; targetRollout != "" {
 		if np.GetAnnotations()[workerCurrentRolloutConfig] == "" {
 			a.reason = "Waiting for NodePool rollout baseline annotation to be initialized"
@@ -543,6 +1036,7 @@ func (r *HostedClusterUpgradeReconciler) assessWorker(ctx context.Context, np *u
 	hash := np.GetAnnotations()[workerCurrentConfig]
 	bootstrap, _, _ := unstructured.NestedString(backing.Object, "spec", "template", "spec", "bootstrap", "dataSecretName")
 	if hash == "" || bootstrap != "user-data-"+np.GetName()+"-"+hash {
+		a.reason = withActivityDetail(fmt.Sprintf("Waiting for CAPI %s bootstrap dataSecretName to match NodePool config hash", backing.GetKind()), activityDetail)
 		return a, nil
 	}
 	if strategy == "InPlace" {
@@ -550,6 +1044,7 @@ func (r *HostedClusterUpgradeReconciler) assessWorker(ctx context.Context, np *u
 		// config hash. This is stronger than per-Machine version annotations, whose
 		// last-machine update can be skipped by HCCO's early completion return.
 		if backing.GetAnnotations()[workerTargetConfig] != hash || backing.GetAnnotations()[workerCurrentConfig] != hash {
+			a.reason = withActivityDetail(fmt.Sprintf("Waiting for InPlace MachineSet config hash convergence (%d/%d updated)", a.updated, desired), activityDetail)
 			return a, nil
 		}
 		var healthy, unhealthy int64
@@ -562,11 +1057,13 @@ func (r *HostedClusterUpgradeReconciler) assessWorker(ctx context.Context, np *u
 			unhealthy += u
 		}
 		if healthy != desired || unhealthy != 0 {
+			a.reason = withActivityDetail(fmt.Sprintf("Waiting for healthy guest nodes (ready: %d/%d, unready: %d)", healthy, desired, unhealthy), activityDetail)
 			return a, nil
 		}
 		a.updated, a.ready = int32(desired), int32(desired)
 	}
 	if a.updated != int32(desired) || a.ready != int32(desired) || a.total != int32(desired) {
+		a.reason = withActivityDetail(fmt.Sprintf("Waiting for worker node counts to match desired capacity (updated: %d/%d, ready: %d/%d)", a.updated, desired, a.ready, desired), activityDetail)
 		return a, nil
 	}
 	a.complete, a.reason = true, ""

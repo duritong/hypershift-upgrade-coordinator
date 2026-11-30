@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	upgradev1alpha1 "github.com/duritong/hypershift-upgrade-coordinator/api/v1alpha1"
@@ -91,8 +92,13 @@ func (r *HostedClusterUpgradeReconciler) verifyReleasePayloads(ctx context.Conte
 			images = append(images, struct{ step, image string }{"intermediate", intermediate})
 		}
 	}
-	hcMirrors := hostedClusterMirrors(hc)
-	mgmtMirrors := r.managementClusterMirrors(ctx)
+	var clusterMirrorMaps []map[string][]string
+	if hcu != nil && hcu.Spec.ControlPlane.ImageContentSources != nil {
+		clusterMirrorMaps = append(clusterMirrorMaps, hcuSpecMirrors(hcu))
+	} else {
+		clusterMirrorMaps = append(clusterMirrorMaps, hostedClusterMirrors(hc))
+	}
+	clusterMirrorMaps = append(clusterMirrorMaps, r.managementClusterMirrors(ctx))
 	reqLogger := log.FromContext(ctx)
 
 	for _, candidate := range images {
@@ -101,7 +107,7 @@ func (r *HostedClusterUpgradeReconciler) verifyReleasePayloads(ctx context.Conte
 			return fmt.Errorf("%s release image claim is invalid", candidate.step)
 		}
 
-		candidatesToTry := resolveImageCandidates(candidate.image, hcMirrors, mgmtMirrors)
+		candidatesToTry := resolveImageCandidates(candidate.image, clusterMirrorMaps...)
 		var verifiedMetadata *ReleaseMetadata
 		var lastResolveErr error
 		var attempted []string
@@ -165,6 +171,26 @@ func (r *HostedClusterUpgradeReconciler) verifyReleasePayloads(ctx context.Conte
 	return nil
 }
 
+func hcuSpecMirrors(hcu *upgradev1alpha1.HostedClusterUpgrade) map[string][]string {
+	if hcu == nil || hcu.Spec.ControlPlane.ImageContentSources == nil || len(*hcu.Spec.ControlPlane.ImageContentSources) == 0 {
+		return nil
+	}
+	mirrorsMap := make(map[string][]string, len(*hcu.Spec.ControlPlane.ImageContentSources))
+	for _, entry := range *hcu.Spec.ControlPlane.ImageContentSources {
+		source := strings.TrimRight(strings.TrimSpace(entry.Source), "/")
+		if source == "" {
+			continue
+		}
+		for _, m := range entry.Mirrors {
+			mirrorStr := strings.TrimSpace(m)
+			if mirrorStr != "" {
+				mirrorsMap[source] = append(mirrorsMap[source], mirrorStr)
+			}
+		}
+	}
+	return mirrorsMap
+}
+
 // hostedClusterMirrors extracts source-to-mirrors mappings from HostedCluster spec.imageContentSources.
 func hostedClusterMirrors(hc *unstructured.Unstructured) map[string][]string {
 	if hc == nil {
@@ -181,7 +207,7 @@ func hostedClusterMirrors(hc *unstructured.Unstructured) map[string][]string {
 			continue
 		}
 		source, _ := entry["source"].(string)
-		source = strings.TrimSpace(source)
+		source = strings.TrimRight(strings.TrimSpace(source), "/")
 		if source == "" {
 			continue
 		}
@@ -212,6 +238,7 @@ func (r *HostedClusterUpgradeReconciler) managementClusterMirrors(ctx context.Co
 		Kind:    "ImageDigestMirrorSet",
 	})
 	if err := r.Client.List(ctx, idmsList); err == nil {
+		sort.Slice(idmsList.Items, func(i, j int) bool { return idmsList.Items[i].GetName() < idmsList.Items[j].GetName() })
 		for _, item := range idmsList.Items {
 			entries, found, _ := unstructured.NestedSlice(item.Object, "spec", "imageDigestMirrors")
 			if !found {
@@ -223,7 +250,7 @@ func (r *HostedClusterUpgradeReconciler) managementClusterMirrors(ctx context.Co
 					continue
 				}
 				source, _ := m["source"].(string)
-				source = strings.TrimSpace(source)
+				source = strings.TrimRight(strings.TrimSpace(source), "/")
 				if source == "" {
 					continue
 				}
@@ -247,6 +274,7 @@ func (r *HostedClusterUpgradeReconciler) managementClusterMirrors(ctx context.Co
 		Kind:    "ImageContentSourcePolicy",
 	})
 	if err := r.Client.List(ctx, icspList); err == nil {
+		sort.Slice(icspList.Items, func(i, j int) bool { return icspList.Items[i].GetName() < icspList.Items[j].GetName() })
 		for _, item := range icspList.Items {
 			entries, found, _ := unstructured.NestedSlice(item.Object, "spec", "repositoryDigestMirrors")
 			if !found {
@@ -258,7 +286,7 @@ func (r *HostedClusterUpgradeReconciler) managementClusterMirrors(ctx context.Co
 					continue
 				}
 				source, _ := m["source"].(string)
-				source = strings.TrimSpace(source)
+				source = strings.TrimRight(strings.TrimSpace(source), "/")
 				if source == "" {
 					continue
 				}
@@ -277,9 +305,46 @@ func (r *HostedClusterUpgradeReconciler) managementClusterMirrors(ctx context.Co
 	return mirrorsMap
 }
 
-// resolveImageCandidates generates candidate image pullspecs by applying registry mirrors.
-// Mirrors from the HostedCluster and management cluster take priority in order;
-// the original image is always included as the final fallback.
+// refMatchingPrefix implements containers/image pkg/sysregistriesv2 prefix matching:
+// returns the matched prefix length in image when prefix matches a registry host,
+// wildcard subdomain (*.example.com), repository namespace, or full repository, or -1.
+// Unlike raw strings.HasPrefix, ':' is only accepted after the repository path so
+// "example.com" never mis-matches "example.com:5000/repo".
+func refMatchingPrefix(image, prefix string) int {
+	if strings.HasPrefix(prefix, "*.") {
+		if len(prefix) <= 2 || strings.ContainsAny(prefix[2:], "*/:@") {
+			return -1
+		}
+		beforeAt, _, _ := strings.Cut(image, "@")
+		hostPort, _, _ := strings.Cut(beforeAt, "/")
+		host, _, _ := strings.Cut(hostPort, ":")
+		domainSuffix := prefix[1:] // ".example.com"
+		if len(host) > len(domainSuffix) && strings.HasSuffix(host, domainSuffix) {
+			return len(host)
+		}
+		return -1
+	}
+	if len(image) < len(prefix) || !strings.HasPrefix(image, prefix) {
+		return -1
+	}
+	if len(image) == len(prefix) {
+		return len(prefix)
+	}
+	c := image[len(prefix)]
+	if c == '/' || c == '@' || (c == ':' && !strings.Contains(image[len(prefix):], "/")) {
+		return len(prefix)
+	}
+	return -1
+}
+
+// resolveImageCandidates generates candidate image pullspecs following containers/image
+// pkg/sysregistriesv2 FindRegistry longest-prefix-first semantics:
+//  1. More specific (longer concrete) source prefixes ALWAYS take precedence over shorter
+//     registry/namespace/wildcard prefixes (e.g. "quay.io/openshift-release-dev/ocp-release"
+//     always precedes "quay.io/openshift-release-dev" and "quay.io", and exact "a.example.com"
+//     precedes "*.example.com").
+//  2. Equal-specificity prefixes preserve mirrorMaps priority order and lexicographical source order.
+//  3. The original image is always appended last as the final fallback.
 func resolveImageCandidates(image string, mirrorMaps ...map[string][]string) []string {
 	seen := make(map[string]bool)
 	var candidates []string
@@ -292,35 +357,76 @@ func resolveImageCandidates(image string, mirrorMaps ...map[string][]string) []s
 		}
 	}
 
-	for _, mirrors := range mirrorMaps {
-		for source, mirrorList := range mirrors {
-			cleanSource := strings.TrimSuffix(strings.TrimSpace(source), "/")
-			if cleanSource == "" {
+	type matchedRule struct {
+		source      string
+		prefixLen   int
+		concreteLen int
+		isWildcard  bool
+		mapPriority int
+		mirrors     []string
+	}
+	var matches []matchedRule
+
+	for mapIdx, mirrors := range mirrorMaps {
+		rawSources := make([]string, 0, len(mirrors))
+		for source := range mirrors {
+			rawSources = append(rawSources, source)
+		}
+		sort.Strings(rawSources)
+		normalizedMap := make(map[string][]string, len(mirrors))
+		for _, source := range rawSources {
+			cleanSource := strings.TrimRight(strings.TrimSpace(source), "/")
+			if cleanSource != "" {
+				normalizedMap[cleanSource] = append(normalizedMap[cleanSource], mirrors[source]...)
+			}
+		}
+		for cleanSource, mirrorList := range normalizedMap {
+			matchLen := refMatchingPrefix(image, cleanSource)
+			if matchLen == -1 {
 				continue
 			}
-			var suffix string
-			var matched bool
-			if image == cleanSource {
-				matched = true
-				suffix = ""
-			} else if strings.HasPrefix(image, cleanSource+"/") {
-				matched = true
-				suffix = "/" + strings.TrimPrefix(image, cleanSource+"/")
-			} else if strings.HasPrefix(image, cleanSource+":") {
-				matched = true
-				suffix = ":" + strings.TrimPrefix(image, cleanSource+":")
-			} else if strings.HasPrefix(image, cleanSource+"@") {
-				matched = true
-				suffix = "@" + strings.TrimPrefix(image, cleanSource+"@")
+			wildcard := strings.HasPrefix(cleanSource, "*.")
+			concrete := len(cleanSource)
+			if wildcard {
+				concrete = len(cleanSource) - 1
 			}
-			if matched {
-				for _, mirror := range mirrorList {
-					cleanMirror := strings.TrimSuffix(strings.TrimSpace(mirror), "/")
-					if cleanMirror != "" {
-						addCandidate(cleanMirror + suffix)
-					}
-				}
+			matches = append(matches, matchedRule{
+				source:      cleanSource,
+				prefixLen:   matchLen,
+				concreteLen: concrete,
+				isWildcard:  wildcard,
+				mapPriority: mapIdx,
+				mirrors:     mirrorList,
+			})
+		}
+	}
+
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].concreteLen != matches[j].concreteLen {
+			return matches[i].concreteLen > matches[j].concreteLen
+		}
+		if matches[i].isWildcard != matches[j].isWildcard {
+			return !matches[i].isWildcard
+		}
+		if matches[i].mapPriority != matches[j].mapPriority {
+			return matches[i].mapPriority < matches[j].mapPriority
+		}
+		return matches[i].source < matches[j].source
+	})
+
+	for _, m := range matches {
+		suffix := image[m.prefixLen:]
+		for _, mirror := range m.mirrors {
+			cleanMirror := strings.TrimRight(strings.TrimSpace(mirror), "/")
+			if cleanMirror == "" {
+				continue
 			}
+			// Wildcard host matches preserve ":port/..." in suffix; do not concatenate
+			// a port suffix onto a mirror that already specifies a path or port.
+			if m.isWildcard && strings.HasPrefix(suffix, ":") && strings.Contains(suffix, "/") && (strings.Contains(cleanMirror, "/") || strings.Contains(cleanMirror, ":")) {
+				continue
+			}
+			addCandidate(cleanMirror + suffix)
 		}
 	}
 

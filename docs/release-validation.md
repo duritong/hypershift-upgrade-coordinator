@@ -37,6 +37,7 @@ HUC authenticates to container registries using the pull secret configured on th
 - **Secret Retrieval:** HUC reads the secret referenced by `HostedCluster.spec.pullSecret` from the HostedCluster namespace.
 - **Format:** The secret must contain a valid `.dockerconfigjson` entry.
 - **Security:** Secret contents, tokens, and raw registry credentials are never logged or stored in CR status fields. If authentication fails, HUC surfaces a sanitized verification error and retries periodically.
+- **Credential Scope:** The longest matching repository/namespace prefix wins over host-wide credentials; sibling paths never share scoped credentials. Bare keys ending in `/v1` or `/v2` remain repository scopes. Scheme-qualified host-level API endpoints such as `https://registry.example.com/v2/` are treated as legacy host credentials. Docker Hub hostname aliases are normalized without changing repository paths.
 - **Anonymous Registries:** Anonymous access is permitted only if the `HostedCluster` does not define a pull secret (primarily used in local development fixtures).
 
 ---

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	upgradev1alpha1 "github.com/duritong/hypershift-upgrade-coordinator/api/v1alpha1"
+	"github.com/google/go-containerregistry/pkg/name"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -234,20 +235,44 @@ func TestReleasePayloadMatchesWorkerArchitecture(t *testing.T) {
 
 func TestResolveImageCandidates(t *testing.T) {
 	image := "quay.io/openshift-release-dev/ocp-release:4.20.44-x86_64@sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+
+	// Reproduces real-world overlapping prefixes:
+	//   - shorter namespace prefix "quay.io/openshift-release-dev" in hcMirrors
+	//   - shorter registry prefix "quay.io" in hcMirrors
+	//   - exact repository prefix "quay.io/openshift-release-dev/ocp-release" -> "/openshift/release-images" in mgmtMirrors
+	// Longest prefix MUST win deterministically on every invocation (no Go map randomness),
+	// and host without port must never mis-match host:port.
 	hcMirrors := map[string][]string{
+		"quay.io":                       {"mirror-root.example.com"},
+		"quay.io/openshift-release-dev": {"mirror-ns.example.com/openshift-release-dev"},
+		"quay.io:5000":                  {"wrong-port.example.com"},
+	}
+	mgmtMirrors := map[string][]string{
 		"quay.io/openshift-release-dev/ocp-release": {
 			"mirror1.example.com/openshift/release-images",
 			"mirror2.example.com/openshift/release-images",
 		},
 	}
-	candidates := resolveImageCandidates(image, hcMirrors)
 	want := []string{
 		"mirror1.example.com/openshift/release-images:4.20.44-x86_64@sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
 		"mirror2.example.com/openshift/release-images:4.20.44-x86_64@sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+		"mirror-ns.example.com/openshift-release-dev/ocp-release:4.20.44-x86_64@sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+		"mirror-root.example.com/openshift-release-dev/ocp-release:4.20.44-x86_64@sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
 		image,
 	}
-	if !reflect.DeepEqual(candidates, want) {
-		t.Fatalf("resolveImageCandidates() = %v, want %v", candidates, want)
+	for range 50 {
+		candidates := resolveImageCandidates(image, hcMirrors, mgmtMirrors)
+		if !reflect.DeepEqual(candidates, want) {
+			t.Fatalf("resolveImageCandidates() = %v, want %v", candidates, want)
+		}
+	}
+
+	portImage := "registry.example.com:5000/openshift/release-images:4.20.44-x86_64@sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+	portCandidates := resolveImageCandidates(portImage, map[string][]string{
+		"registry.example.com": {"wrong-no-port.example.com"},
+	})
+	if !reflect.DeepEqual(portCandidates, []string{portImage}) {
+		t.Fatalf("host without port matched host:port image: %v", portCandidates)
 	}
 }
 
@@ -325,5 +350,220 @@ func TestReleaseValidationWithAdditionalTrustBundle(t *testing.T) {
 
 	if string(resolver.receivedCA) != string(caCertPEM) {
 		t.Fatalf("resolver did not receive custom CA bundle: got %q, want %q", string(resolver.receivedCA), string(caCertPEM))
+	}
+}
+
+func TestReleaseValidationHCUMirrorsOverrideStaleHostedClusterMirrors(t *testing.T) {
+	img := "quay.io/openshift-release-dev/ocp-release:4.21.0-x86_64@sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+
+	t.Run("explicit empty ImageContentSources clears stale HostedCluster mirror", func(t *testing.T) {
+		hcu := regressionHCU(upgradev1alpha1.PhasePendingSchedule)
+		hcu.Spec.TargetReleaseImage = img
+		empty := []upgradev1alpha1.ImageContentSource{}
+		hcu.Spec.ControlPlane.ImageContentSources = &empty
+		hc := regressionHC("4.20.0")
+		_ = unstructured.SetNestedSlice(hc.Object, []interface{}{
+			map[string]interface{}{
+				"source":  "quay.io/openshift-release-dev/ocp-release",
+				"mirrors": []interface{}{"stale-broken-mirror.example.com/ocp-release"},
+			},
+		}, "spec", "imageContentSources")
+
+		resolver := &caRecordingResolver{shouldFail: map[string]bool{}}
+		c := &regressionClient{objects: []client.Object{hcu, hc}}
+		r := &HostedClusterUpgradeReconciler{Client: c, APIReader: c, ReleaseResolver: resolver}
+		got := reconcileReleaseTest(t, r, c, hcu)
+		if got.Status.Phase == upgradev1alpha1.PhaseBlocked {
+			t.Fatalf("unexpected block: %s", got.Status.Message)
+		}
+		if len(resolver.calls) != 1 || resolver.calls[0] != img {
+			t.Fatalf("resolver calls = %v, want only upstream %q (stale HC mirror skipped)", resolver.calls, img)
+		}
+	})
+
+	t.Run("wildcard host matching handles ports, repeated labels, and exact host precedence", func(t *testing.T) {
+		portImg := "sub.corp.com:5000/openshift/release:4.21.0-x86_64@sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+		got := resolveImageCandidates(portImg, map[string][]string{
+			"*.corp.com":         {"mirror.internal", "mirror-with-port.internal:8443"},
+			"sub.corp.com:5000":  {"exact.internal:5000"},
+			"sub.corp.com:5000/": {"trailing-slash.internal:5000"},
+		})
+		if len(got) < 3 ||
+			!strings.HasPrefix(got[0], "exact.internal:5000/") ||
+			!strings.HasPrefix(got[1], "trailing-slash.internal:5000/") {
+			t.Fatalf("exact host:port with trailing-slash merge should precede wildcard *.corp.com: got %v", got)
+		}
+		noPortImg := "a.corp.com/openshift/release:4.21.0-x86_64@sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+		noPortGot := resolveImageCandidates(noPortImg, map[string][]string{
+			"*.corp.com": {"wildcard.internal"},
+			"a.corp.com": {"exact-a.internal"},
+		})
+		if !strings.HasPrefix(noPortGot[0], "exact-a.internal/") {
+			t.Fatalf("exact host a.corp.com must precede equal-string-length *.corp.com: got %v", noPortGot)
+		}
+		for _, cand := range got {
+			if strings.Contains(cand, "mirror-with-port.internal:8443:5000") {
+				t.Fatalf("wildcard port candidate produced invalid double port: %q", cand)
+			}
+		}
+		foundWildcardPort := false
+		for _, cand := range got {
+			if cand == "mirror.internal:5000/openshift/release:4.21.0-x86_64@sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef" {
+				foundWildcardPort = true
+			}
+		}
+		if !foundWildcardPort {
+			t.Fatalf("wildcard host match failed on host:port image: got %v", got)
+		}
+
+		repeatImg := "reg.corp.com.mirror.corp.com/repo:4.21.0-x86_64@sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+		repeatGot := resolveImageCandidates(repeatImg, map[string][]string{
+			"*.corp.com": {"mirror.internal"},
+		})
+		if repeatGot[0] != "mirror.internal/repo:4.21.0-x86_64@sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef" {
+			t.Fatalf("repeated domain label wildcard rewrite = %q", repeatGot[0])
+		}
+	})
+}
+
+func TestReleaseRegistryAuthNoSiblingCollisionAndDockerIONormalization(t *testing.T) {
+	secret := []byte(`{"auths":{
+		"quay.io/unrelated-org":{"username":"wrong-org","password":"bad"},
+		"https://quay.io/openshift-release-dev":{"username":"ocp-org","password":"good"},
+		"docker.io/myorg":{"username":"docker-org","password":"dpass"}
+	}}`)
+
+	quayRepo, err := name.NewRepository("quay.io/openshift-release-dev/ocp-release")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 25; i++ {
+		auth, err := releaseRegistryAuth(secret, quayRepo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := auth.Authorization()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Username != "ocp-org" {
+			t.Fatalf("iteration %d: selected %q, want ocp-org (sibling quay.io/unrelated-org must never collide)", i, cfg.Username)
+		}
+	}
+
+	otherQuayRepo, err := name.NewRepository("quay.io/other-team/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherAuth, err := releaseRegistryAuth(secret, otherQuayRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCfg, err := otherAuth.Authorization()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otherCfg.Username != "" {
+		t.Fatalf("selected %q for quay.io/other-team/app, want anonymous when only sibling org exists", otherCfg.Username)
+	}
+
+	dockerRepo, err := name.NewRepository("index.docker.io/myorg/custom-release")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dockerAuth, err := releaseRegistryAuth(secret, dockerRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dockerCfg, err := dockerAuth.Authorization()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dockerCfg.Username != "docker-org" {
+		t.Fatalf("docker.io/myorg prefix did not match index.docker.io/myorg/custom-release: got %q", dockerCfg.Username)
+	}
+}
+
+func TestReleaseRegistryAuthVersionPathScopes(t *testing.T) {
+	for _, version := range []string{"v1", "v2"} {
+		for _, withHost := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/host=%t", version, withHost), func(t *testing.T) {
+				hostEntry, fallback := "", ""
+				if withHost {
+					hostEntry = `"quay.io":{"username":"host","password":"host-pass"},`
+					fallback = "host"
+				}
+				secret := []byte(fmt.Sprintf(`{"auths":{%s
+					"quay.io/%s":{"username":"scoped","password":"scoped-pass"},
+					"quay.io/%s/team":{"username":"team","password":"team-pass"}
+				}}`, hostEntry, version, version))
+				for _, tc := range []struct {
+					repository string
+					want       string
+				}{
+					{"quay.io/" + version, "scoped"},
+					{"quay.io/" + version + "/app", "scoped"},
+					{"quay.io/" + version + "/team/app", "team"},
+					{"quay.io/" + version + "/team-other/app", "scoped"},
+					{"quay.io/" + version + "0/app", fallback},
+					{"quay.io/other/app", fallback},
+					{"quay.io/other/" + version, fallback},
+				} {
+					t.Run(tc.repository, func(t *testing.T) {
+						repository, err := name.NewRepository(tc.repository)
+						if err != nil {
+							t.Fatal(err)
+						}
+						auth, err := releaseRegistryAuth(secret, repository)
+						if err != nil {
+							t.Fatal(err)
+						}
+						cfg, err := auth.Authorization()
+						if err != nil {
+							t.Fatal(err)
+						}
+						if cfg.Username != tc.want {
+							t.Fatalf("selected %q, want %q", cfg.Username, tc.want)
+						}
+					})
+				}
+			})
+		}
+	}
+}
+
+func TestReleaseRegistryAuthDockerAliasesAndLegacyEndpoints(t *testing.T) {
+	for _, keyHost := range []string{"docker.io", "index.docker.io", "registry-1.docker.io"} {
+		for _, repoHost := range []string{"docker.io", "index.docker.io", "registry-1.docker.io"} {
+			for _, version := range []string{"v1", "v2"} {
+				for _, scheme := range []string{"", "http://", "https://"} {
+					key := scheme + keyHost + "/" + version + "/"
+					t.Run(key+"/"+repoHost, func(t *testing.T) {
+						secret := []byte(fmt.Sprintf(`{"auths":{%q:{"username":"selected","password":"secret"}}}`, key))
+						for _, path := range []string{version + "/app", "other/app"} {
+							repository, err := name.NewRepository(repoHost + "/" + path)
+							if err != nil {
+								t.Fatal(err)
+							}
+							auth, err := releaseRegistryAuth(secret, repository)
+							if err != nil {
+								t.Fatal(err)
+							}
+							cfg, err := auth.Authorization()
+							if err != nil {
+								t.Fatal(err)
+							}
+							want := "selected"
+							if scheme == "" && path == "other/app" {
+								want = ""
+							}
+							if cfg.Username != want {
+								t.Fatalf("%s: selected %q, want %q", repository.Name(), cfg.Username, want)
+							}
+						}
+					})
+				}
+			}
+		}
 	}
 }

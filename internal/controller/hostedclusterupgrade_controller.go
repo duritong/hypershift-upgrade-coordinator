@@ -309,13 +309,19 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 
 	// Save original status for deep-equal check later to avoid redundant updates
 	originalStatus := hcu.Status.DeepCopy()
+	hcu.Status.TargetReleaseSummary = upgradev1alpha1.FormatShortReleaseImage(hcu.Spec.TargetReleaseImage)
 
 	// 2. Check Coordinator Pause State (spec.pausedUntil)
 	isPaused, pausedRequeueAfter, err := checkPausedState(hcu.Spec.PausedUntil, r.now())
 	if err != nil {
 		reqLogger.Error(err, "Failed to parse spec.pausedUntil")
+		if hcu.Status.Phase == upgradev1alpha1.PhasePaused {
+			hcu.Status.Phase = hcu.Status.PhaseBeforePause
+			hcu.Status.PhaseBeforePause = ""
+		}
 		markUpgradeBlocked(hcu)
 		hcu.Status.Message = fmt.Errorf("invalid spec.pausedUntil format: %v", err).Error()
+		clearStalePreActuationQuiescenceBlockers(hcu, r.now())
 
 		// Record metric failure
 		metricFailedTotal.WithLabelValues(hcu.Namespace, hcu.Name, "", "", "pausedUntilParseError").Inc()
@@ -373,6 +379,10 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 		return ctrl.Result{RequeueAfter: pausedRequeueAfter}, nil
 	}
 
+	if hcu.Status.Phase == upgradev1alpha1.PhasePaused {
+		hcu.Status.Phase = hcu.Status.PhaseBeforePause
+		hcu.Status.PhaseBeforePause = ""
+	}
 	// 3. Fetch the Target HostedCluster to extract versions and status
 	uHC := &unstructured.Unstructured{}
 	uHC.SetGroupVersionKind(gvkHC)
@@ -381,6 +391,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 		if apierrors.IsNotFound(err) {
 			markUpgradeBlocked(hcu)
 			hcu.Status.Message = fmt.Sprintf("Target HostedCluster '%s' does not exist inside namespace '%s'", hcu.Name, hcu.Namespace)
+			clearStalePreActuationQuiescenceBlockers(hcu, r.now())
 
 			// Record metric failure
 			metricFailedTotal.WithLabelValues(hcu.Namespace, hcu.Name, "", "", "HostedClusterNotFound").Inc()
@@ -406,6 +417,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 	if err := upgradev1alpha1.RejectControlPlaneReleaseOverride(uHC); err != nil {
 		markUpgradeBlocked(hcu)
 		hcu.Status.Message = err.Error()
+		clearStalePreActuationQuiescenceBlockers(hcu, r.now())
 		r.updateConditions(hcu)
 		r.exposePhaseMetrics(ctx, hcu, uHC)
 		if !reflect.DeepEqual(originalStatus, &hcu.Status) {
@@ -425,6 +437,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 		if err := upgradev1alpha1.ValidateUpgradePath(currentRelease, hcu.Spec.TargetReleaseImage, hcu.Spec.IntermediateReleaseImage, true); err != nil {
 			markUpgradeBlocked(hcu)
 			hcu.Status.Message = fmt.Sprintf("Upgrade version safety gate blocked: %v", err)
+			clearStalePreActuationQuiescenceBlockers(hcu, r.now())
 			r.updateConditions(hcu)
 			r.exposePhaseMetrics(ctx, hcu, uHC)
 			if !reflect.DeepEqual(originalStatus, &hcu.Status) {
@@ -437,6 +450,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 	if err := r.validateUpgradePlan(ctx, hcu, uHC); err != nil {
 		markUpgradeBlocked(hcu)
 		hcu.Status.Message = fmt.Sprintf("Upgrade plan safety gate blocked: %v", err)
+		clearStalePreActuationQuiescenceBlockers(hcu, r.now())
 		r.updateConditions(hcu)
 		r.exposePhaseMetrics(ctx, hcu, uHC)
 		if !reflect.DeepEqual(originalStatus, &hcu.Status) {
@@ -448,6 +462,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 	if err := r.verifyReleasePayloads(ctx, hcu, uHC); err != nil {
 		markUpgradeBlocked(hcu)
 		hcu.Status.Message = fmt.Sprintf("Release payload safety gate blocked: %v", err)
+		clearStalePreActuationQuiescenceBlockers(hcu, r.now())
 		r.updateConditions(hcu)
 		r.exposePhaseMetrics(ctx, hcu, uHC)
 		if !reflect.DeepEqual(originalStatus, &hcu.Status) {
@@ -466,10 +481,6 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 
 	// 5. Run State Machine transitions
-	if hcu.Status.Phase == upgradev1alpha1.PhasePaused {
-		hcu.Status.Phase = hcu.Status.PhaseBeforePause
-		hcu.Status.PhaseBeforePause = ""
-	}
 	retryBlockedStep(hcu)
 	if hcu.Status.Phase == upgradev1alpha1.PhaseUpgradingNodePools && hcu.Status.ControlPlaneStatus.TargetReleaseImage != "" && hcu.Status.ControlPlaneStatus.TargetReleaseImage != hcu.Spec.TargetReleaseImage {
 		// A changed plan must verify its new control plane before touching workers.
@@ -513,7 +524,8 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 			}
 			hcu.Status = upgradev1alpha1.HostedClusterUpgradeStatus{
 				GuestAccess: access, Conditions: foreign,
-				ProtectedConfigMaps: hcu.Status.ProtectedConfigMaps,
+				ProtectedConfigMaps:  hcu.Status.ProtectedConfigMaps,
+				TargetReleaseSummary: upgradev1alpha1.FormatShortReleaseImage(hcu.Spec.TargetReleaseImage),
 			}
 			_, hcu.Status.InitialVersion = GetHostedClusterCurrentRelease(uHC)
 		} else if hcu.Status.CompletedPlanHash == "" {
@@ -524,6 +536,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 		if err := r.reconcileConfigProtection(ctx, hcu, false); err != nil {
 			markUpgradeBlocked(hcu)
 			hcu.Status.Message = fmt.Sprintf("ConfigMap protection blocked: %v", err)
+			clearStalePreActuationQuiescenceBlockers(hcu, r.now())
 			r.updateConditions(hcu)
 			r.exposePhaseMetrics(ctx, hcu, uHC)
 			if !reflect.DeepEqual(originalStatus, &hcu.Status) {
@@ -546,6 +559,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 
 	var stateRequeueAfter time.Duration
+	quiescenceBlocked := false
 	if hcu.Status.Phase == upgradev1alpha1.PhasePendingSchedule || hcu.Status.Phase == upgradev1alpha1.PhaseInstalling || hcu.Status.Phase == upgradev1alpha1.PhaseUpgradingNodePools {
 		r.observeGuest(ctx, hcu, uHC)
 	}
@@ -632,8 +646,20 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 				stateRequeueAfter = 10 * time.Second
 				break
 			}
-			if err := r.WorkerPrerequisite(ctx, hcu); err != nil {
+			quiescent, hardBlocked, quiescenceMsg, err := r.reconcileWorkerQuiescenceGate(ctx, hcu)
+			if err != nil {
 				return ctrl.Result{}, fmt.Errorf("worker prerequisite before locks: %w", err)
+			}
+			if !quiescent {
+				quiescenceBlocked = true
+				if hardBlocked {
+					markUpgradeBlocked(hcu)
+					hcu.Status.Message = sanitizeDrainText("Worker NodePool prerequisite blocked: "+quiescenceMsg, 512)
+				} else {
+					hcu.Status.Message = sanitizeDrainText("Waiting for worker NodePool quiescence: "+quiescenceMsg, 512)
+				}
+				stateRequeueAfter = 10 * time.Second
+				break
 			}
 			baselinePolicy := guest.Policy{Purpose: guest.WorkerGuard}
 			if !samePayload(next, baseline) {
@@ -760,8 +786,20 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 			stateRequeueAfter = 10 * time.Second
 			break
 		}
-		if err := r.WorkerPrerequisite(ctx, hcu); err != nil {
+		quiescent, hardBlocked, quiescenceMsg, err := r.reconcileWorkerQuiescenceGate(ctx, hcu)
+		if err != nil {
 			return ctrl.Result{}, fmt.Errorf("worker prerequisite before CP change: %w", err)
+		}
+		if !quiescent {
+			quiescenceBlocked = true
+			if hardBlocked {
+				markUpgradeBlocked(hcu)
+				hcu.Status.Message = sanitizeDrainText("Worker NodePool prerequisite blocked: "+quiescenceMsg, 512)
+			} else {
+				hcu.Status.Message = sanitizeDrainText("Waiting for worker NodePool quiescence: "+quiescenceMsg, 512)
+			}
+			stateRequeueAfter = 10 * time.Second
+			break
 		}
 		cpPolicy := guest.Policy{Purpose: guest.WorkerGuard}
 		if !samePayload(nextReleaseImage, baseline) {
@@ -774,8 +812,20 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 		if err := r.lockClusterNodePools(ctx, hcu, uHC); err != nil {
 			return ctrl.Result{}, fmt.Errorf("lock NodePools during CP upgrade: %w", err)
 		}
-		if err := r.WorkerPrerequisite(ctx, hcu); err != nil {
+		quiescent, hardBlocked, quiescenceMsg, err = r.reconcileWorkerQuiescenceGate(ctx, hcu)
+		if err != nil {
 			return ctrl.Result{}, fmt.Errorf("worker prerequisite immediately before CP change: %w", err)
+		}
+		if !quiescent {
+			quiescenceBlocked = true
+			if hardBlocked {
+				markUpgradeBlocked(hcu)
+				hcu.Status.Message = sanitizeDrainText("Worker NodePool prerequisite blocked: "+quiescenceMsg, 512)
+			} else {
+				hcu.Status.Message = sanitizeDrainText("Waiting for worker NodePool quiescence: "+quiescenceMsg, 512)
+			}
+			stateRequeueAfter = 10 * time.Second
+			break
 		}
 		if _, err := r.guestGate(ctx, hcu, uHC, baseline, cpPolicy); err != nil {
 			hcu.Status.Message = err.Error()
@@ -924,6 +974,9 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 	} else {
 		hcu.Status.PhaseBeforeBlock = ""
 	}
+	if !quiescenceBlocked {
+		clearStalePreActuationQuiescenceBlockers(hcu, r.now())
+	}
 
 	// Update GitOps standard conditions
 	r.updateConditions(hcu)
@@ -949,6 +1002,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 // updateConditions populates standard Kubernetes / GitOps conditions (Ready, Progressing, Failing)
 func (r *HostedClusterUpgradeReconciler) updateConditions(hcu *upgradev1alpha1.HostedClusterUpgrade) {
 	hcu.Status.ObservedGeneration = hcu.Generation
+	hcu.Status.TargetReleaseSummary = upgradev1alpha1.FormatShortReleaseImage(hcu.Spec.TargetReleaseImage)
 	now := metav1.NewTime(r.now())
 	// Ready Condition
 	readyCond := metav1.Condition{
@@ -1026,7 +1080,7 @@ func nodePoolPause(np *unstructured.Unstructured, hcu *upgradev1alpha1.HostedClu
 		return pause, false, nil
 	}
 	if owner != string(hcu.UID) {
-		return pause, false, fmt.Errorf("NodePool %q has a foreign coordinator lock owned by %q", np.GetName(), owner)
+		return pause, false, fmt.Errorf("NodePool %q has stale/foreign coordinator lock %s=%q (current HostedClusterUpgrade UID %q); remove upgrade.huc.0xshift.dev/worker-lock-* annotations and clear/restore spec.pausedUntil if a previous HostedClusterUpgrade CR was recreated", np.GetName(), workerLockOwner, owner, hcu.UID)
 	}
 	if value != "true" {
 		// A user replaced our lock. Never restore over their new value.
@@ -1112,7 +1166,6 @@ func clearUpgradeGauges(namespace, name string) {
 // exposePhaseMetrics populates core SRE gauge values from the resulting status.
 func (r *HostedClusterUpgradeReconciler) exposePhaseMetrics(ctx context.Context, hcu *upgradev1alpha1.HostedClusterUpgrade, uHC *unstructured.Unstructured) {
 	exposeGuestMetrics(hcu, r.now())
-	exposeDrainMetrics(hcu)
 	labels := prometheus.Labels{"namespace": hcu.Namespace, "name": hcu.Name}
 	for _, gauge := range []*prometheus.GaugeVec{metricPhase, metricDuration, metricStepDuration} {
 		gauge.DeletePartialMatch(labels)
@@ -1167,13 +1220,6 @@ func (r *HostedClusterUpgradeReconciler) exposePhaseMetrics(ctx context.Context,
 				cp := *s
 				schedStart = &cp
 			}
-			var blocked float64
-			for _, status := range hcu.Status.NodePoolStatuses {
-				if status.Name == np.GetName() && status.TargetReleaseImage == hcu.Spec.TargetReleaseImage && len(status.Blockers) > 0 {
-					blocked = 1
-				}
-			}
-			metricNodePoolBlocked.WithLabelValues(hcu.Namespace, hcu.Name, np.GetName(), currentVer, targetVer).Set(blocked)
 			assessment, assessmentErr := r.assessWorkerForPlan(ctx, hcu, &np)
 			replicas, upgraded, readyNodes := assessment.total, assessment.updated, assessment.ready
 			total += replicas
@@ -1196,18 +1242,43 @@ func (r *HostedClusterUpgradeReconciler) exposePhaseMetrics(ctx context.Context,
 					}
 					status.Group = groupName
 					status.ScheduledStart = schedStart
-					if hcu.Status.Phase == upgradev1alpha1.PhasePaused {
-						status.Nodes = upgradev1alpha1.NodeStatusSummary{Total: replicas, Updated: upgraded, Ready: readyNodes}
-						if assessmentErr == nil && assessment.complete {
-							status.Phase = "Completed"
+					if hcu.Status.Phase == upgradev1alpha1.PhaseCompleted {
+						status.Drains = nil
+					}
+					if assessmentErr == nil {
+						d, b := drainCounts(status.Drains)
+						status.Nodes = upgradev1alpha1.NodeStatusSummary{
+							Total:        replicas,
+							Updated:      upgraded,
+							Ready:        readyNodes,
+							Draining:     d,
+							DrainBlocked: b,
+						}
+					}
+					// Retire recovered rollout state even when an earlier control-plane
+					// gate short-circuited, but retain ownership until positive quiescence.
+					if hcu.Status.Phase == upgradev1alpha1.PhasePaused ||
+						(!isWorkerRolloutSummaryContext(hcu) && (status.Phase == "Blocked" || status.Phase == "Upgrading" || status.Phase == "Completed")) {
+						complete := assessmentErr == nil && assessment.complete
+						quiescent := complete
+						if !quiescent && !isWorkerRolloutSummaryContext(hcu) {
+							q, qErr := r.assessWorkerQuiescence(ctx, hcu, &np)
+							quiescent = qErr == nil && q.complete
+						}
+						if quiescent {
+							status.Phase = "WaitingForGroup"
+							if complete {
+								status.Phase = "Completed"
+							} else if schedStart != nil && r.now().Before(schedStart.Time) {
+								status.Phase = "Scheduled"
+							}
+							status.TargetReleaseImage = hcu.Spec.TargetReleaseImage
 							status.StartTime = nil
 							status.Blockers = nil
 							status.Drains = nil
-							metricNodePoolBlocked.WithLabelValues(hcu.Namespace, hcu.Name, np.GetName(), currentVer, targetVer).Set(0)
+							status.Nodes.Draining = 0
+							status.Nodes.DrainBlocked = 0
 						}
-					} else if hcu.Status.Phase == upgradev1alpha1.PhaseCompleted && assessmentErr == nil {
-						status.Nodes = upgradev1alpha1.NodeStatusSummary{Total: replicas, Updated: upgraded, Ready: readyNodes}
-						status.Drains = nil
 					}
 				}
 				if !foundStatus && hcu.Status.Phase == upgradev1alpha1.PhaseCompleted && assessmentErr == nil && assessment.complete {
@@ -1224,6 +1295,13 @@ func (r *HostedClusterUpgradeReconciler) exposePhaseMetrics(ctx context.Context,
 					})
 				}
 			}
+			var blocked float64
+			for _, status := range hcu.Status.NodePoolStatuses {
+				if status.Name == np.GetName() && status.TargetReleaseImage == hcu.Spec.TargetReleaseImage && len(status.Blockers) > 0 {
+					blocked = 1
+				}
+			}
+			metricNodePoolBlocked.WithLabelValues(hcu.Namespace, hcu.Name, np.GetName(), currentVer, targetVer).Set(blocked)
 			var ratio float64
 			if replicas > 0 {
 				ratio = float64(upgraded) / float64(replicas)
@@ -1235,8 +1313,24 @@ func (r *HostedClusterUpgradeReconciler) exposePhaseMetrics(ctx context.Context,
 			ratio = float64(updated) / float64(total)
 		}
 		metricAggregatedNodeRolloutRatio.WithLabelValues(hcu.Namespace, hcu.Name).Set(ratio)
-		if hcu.Status.Phase == upgradev1alpha1.PhasePaused || hcu.Status.Phase == upgradev1alpha1.PhaseCompleted {
-			hcu.Status.AggregatedNodeStatus = upgradev1alpha1.NodeStatusSummary{Total: total, Updated: updated, Ready: ready}
+		if hcu.Status.Phase != upgradev1alpha1.PhaseUpgradingNodePools {
+			var draining, drainBlocked int32
+			if hcu.Status.Phase != upgradev1alpha1.PhaseCompleted {
+				for _, st := range hcu.Status.NodePoolStatuses {
+					if livePools[st.Name] {
+						d, b := drainCounts(st.Drains)
+						draining += d
+						drainBlocked += b
+					}
+				}
+			}
+			hcu.Status.AggregatedNodeStatus = upgradev1alpha1.NodeStatusSummary{
+				Total:        total,
+				Updated:      updated,
+				Ready:        ready,
+				Draining:     draining,
+				DrainBlocked: drainBlocked,
+			}
 		}
 		statuses := hcu.Status.NodePoolStatuses[:0]
 		for _, status := range hcu.Status.NodePoolStatuses {
@@ -1263,13 +1357,15 @@ func (r *HostedClusterUpgradeReconciler) exposePhaseMetrics(ctx context.Context,
 			})
 		}
 		hcu.Status.NodePoolStatuses = statuses
-		if hcu.Status.Phase == upgradev1alpha1.PhasePaused {
+		if hcu.Status.Phase == upgradev1alpha1.PhasePaused || hcu.Status.Phase == upgradev1alpha1.PhasePendingSchedule {
 			machineDrains := r.collectClusterMachineDrains(ctx, hcu)
 			var drainingSum, drainBlockedSum int32
 			for i := range hcu.Status.NodePoolStatuses {
 				status := &hcu.Status.NodePoolStatuses[i]
 				if status.Phase == "Completed" {
 					status.Drains = nil
+					status.Nodes.Draining = 0
+					status.Nodes.DrainBlocked = 0
 					continue
 				}
 				status.Drains = machineDrains[status.Name]
@@ -1281,6 +1377,16 @@ func (r *HostedClusterUpgradeReconciler) exposePhaseMetrics(ctx context.Context,
 			}
 			hcu.Status.AggregatedNodeStatus.Draining = drainingSum
 			hcu.Status.AggregatedNodeStatus.DrainBlocked = drainBlockedSum
+			active := false
+			for _, status := range hcu.Status.NodePoolStatuses {
+				if status.Phase == "Upgrading" || status.Phase == "Blocked" || status.StartTime != nil {
+					active = true
+					break
+				}
+			}
+			if !active {
+				hcu.Status.DrainDiagnostics = nil
+			}
 		}
 	}
 
@@ -1290,6 +1396,7 @@ func (r *HostedClusterUpgradeReconciler) exposePhaseMetrics(ctx context.Context,
 	}
 	now := r.now()
 	hcu.Status.NodeBlockersSummary = computeNodeBlockersSummary(hcu, now)
+	exposeDrainMetrics(hcu)
 	exposeMachineDrainMetrics(hcu, now)
 
 	metricPhase.WithLabelValues(hcu.Namespace, hcu.Name, currentVer, targetVer, intermediateVer).Set(phaseVal)
@@ -1508,7 +1615,7 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 	// Enroll newly observed pools before releasing any group. An already running
 	// external rollout is not cancelled by writing a lock, and must not be queued
 	// as if it were idle. Unknown evidence is conservatively outstanding work.
-	externalWork := make(map[string]bool)
+	externalWork := make(map[string]string)
 	cpPrerequisiteErr := r.verifyControlPlane(ctx, hcu, uHC, targetReleaseImage)
 	for group, pools := range groupPoolsMap {
 		for i := range pools {
@@ -1523,7 +1630,7 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 				continue
 			}
 			if np.pauseErr != nil {
-				externalWork[np.name] = true
+				externalWork[np.name] = np.pauseErr.Error()
 				continue
 			}
 			q, err := r.assessWorkerQuiescence(ctx, hcu, &np.object)
@@ -1531,7 +1638,7 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 				return false, 0, err
 			}
 			if !q.complete {
-				externalWork[np.name] = true
+				externalWork[np.name] = q.reason
 				continue
 			}
 			if cpPrerequisiteErr == nil && !np.ownedLock && !strings.EqualFold(strings.TrimSpace(np.pausedUntil), "true") {
@@ -1583,7 +1690,7 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 	// A pause stops reconciliation, not the upstream rollout. Reserve slots for
 	// all unfinished work, including older plans and pools outside the active group.
 	reserved := make(map[string]bool)
-	oldWork := make(map[string]bool)
+	oldWork := make(map[string]string)
 	activeUpgrades := 0
 	for _, pools := range groupPoolsMap {
 		for _, np := range pools {
@@ -1601,10 +1708,12 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 						return false, 0, err
 					}
 					done = a.complete || assessments[np.name].complete
-					oldWork[np.name] = !done
+					if !done {
+						oldWork[np.name] = a.reason
+					}
 				}
 			}
-			if !done && (started || externalWork[np.name] || (image == targetReleaseImage && !np.ownedLock && !np.paused)) {
+			if !done && (started || externalWork[np.name] != "" || (image == targetReleaseImage && !np.ownedLock && !np.paused)) {
 				reserved[np.name] = true
 				activeUpgrades++
 			}
@@ -1612,7 +1721,7 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 	}
 	hasOldWork := false
 	for _, outstanding := range oldWork {
-		hasOldWork = hasOldWork || outstanding
+		hasOldWork = hasOldWork || outstanding != ""
 	}
 	hasExternalWork := len(externalWork) > 0
 
@@ -1635,13 +1744,13 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 		for _, np := range pools {
 			startTime := hcuStatuses[idx].StartTime
 			statusTarget := targetReleaseImage
-			if externalWork[np.name] {
+			if externalWork[np.name] != "" {
 				statusTarget, _, _ = unstructured.NestedString(np.object.Object, "spec", "release", "image")
 			}
-			if oldWork[np.name] {
+			if oldWork[np.name] != "" {
 				statusTarget = hcuStatuses[idx].TargetReleaseImage
 			}
-			if !oldWork[np.name] && hcuStatuses[idx].TargetReleaseImage != targetReleaseImage {
+			if oldWork[np.name] == "" && hcuStatuses[idx].TargetReleaseImage != targetReleaseImage {
 				startTime = nil
 			}
 			assessment := assessments[np.name]
@@ -1674,13 +1783,13 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 				phase = "Blocked"
 				blockers = append(blockers, np.pauseErr.Error())
 				groupCompleted = false
-			} else if externalWork[np.name] {
+			} else if reason := externalWork[np.name]; reason != "" {
 				phase = "Blocked"
-				blockers = append(blockers, "Externally started or unproven worker rollout is outstanding; waiting for positive quiescence")
+				blockers = append(blockers, sanitizeDrainText("Externally started or unproven worker rollout is outstanding; waiting for positive quiescence: "+reason, 480))
 				groupCompleted = false
-			} else if oldWork[np.name] {
+			} else if reason := oldWork[np.name]; reason != "" {
 				phase = "Blocked"
-				blockers = append(blockers, "Previous worker target still outstanding; waiting for authoritative completion before changing plans")
+				blockers = append(blockers, sanitizeDrainText("Previous worker target still outstanding; waiting for authoritative completion before changing plans: "+reason, 480))
 				groupCompleted = false
 			} else if isUpgraded {
 				if np.ownedLock {

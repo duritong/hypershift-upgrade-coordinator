@@ -31,9 +31,14 @@ spec:
       jsonPath: .status.nodeBlockersSummary
       name: Node-Blockers
       type: string
-    - description: Target OpenShift release image
-      jsonPath: .spec.targetReleaseImage
+    - description: Compact target release tag and short digest
+      jsonPath: .status.targetReleaseSummary
       name: Target-Image
+      type: string
+    - description: Full target OpenShift release pullspec
+      jsonPath: .spec.targetReleaseImage
+      name: Target-Pullspec
+      priority: 1
       type: string
     - description: Current status message
       jsonPath: .status.message
@@ -850,6 +855,13 @@ spec:
               startTime:
                 description: StartTime is the time when the upgrade actually commenced.
                 format: date-time
+                type: string
+              targetReleaseSummary:
+                description: |-
+                  TargetReleaseSummary formats spec.targetReleaseImage concisely for CLI table output
+                  (e.g. "4.21.42-x86_64@sha256:22222222"), keeping the human-readable tag and short digest
+                  while omitting registry/path noise; the full pullspec remains in `-o wide`.
+                maxLength: 128
                 type: string
               workerAdmission:
                 description: WorkerAdmission records compatible stage adoption, never
