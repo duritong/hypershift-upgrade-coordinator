@@ -3,7 +3,7 @@ module github.com/duritong/hypershift-upgrade-coordinator
 go 1.26.10
 
 require (
-	github.com/docker/cli v29.10.0+incompatible
+	github.com/docker/cli v29.10.1+incompatible
 	github.com/google/go-containerregistry v0.22.1
 	github.com/klauspost/compress v1.20.5
 	github.com/onsi/ginkgo/v2 v2.34.0
