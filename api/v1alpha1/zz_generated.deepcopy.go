@@ -370,8 +370,8 @@ func (in *HostedClusterUpgradeStatus) DeepCopyInto(out *HostedClusterUpgradeStat
 		(*in).DeepCopyInto(*out)
 	}
 	out.AggregatedNodeStatus = in.AggregatedNodeStatus
-	if in.ProtectedConfigMaps != nil {
-		in, out := &in.ProtectedConfigMaps, &out.ProtectedConfigMaps
+	if in.ManagedConfigMaps != nil {
+		in, out := &in.ManagedConfigMaps, &out.ManagedConfigMaps
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}

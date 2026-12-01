@@ -41,16 +41,28 @@ func TestConfigMapRBACIsMinimal(t *testing.T) {
 	if err := yaml.Unmarshal(data, &role); err != nil {
 		t.Fatal(err)
 	}
+	allowed := map[string]bool{
+		"get":    true,
+		"list":   true,
+		"watch":  true,
+		"create": true,
+		"delete": true,
+	}
+	found := false
 	for _, rule := range role.Rules {
 		for _, resource := range rule.Resources {
 			if resource != "configmaps" {
 				continue
 			}
+			found = true
 			for _, verb := range rule.Verbs {
-				if verb != "get" && verb != "update" && verb != "patch" {
+				if !allowed[verb] {
 					t.Fatalf("configmaps has unnecessary %s permission", verb)
 				}
 			}
 		}
+	}
+	if !found {
+		t.Fatal("missing configmaps RBAC rule")
 	}
 }

@@ -19,13 +19,17 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// ManagedConfigSnapshotLabel marks immutable snapshot ConfigMaps created by HUC.
+const ManagedConfigSnapshotLabel = "upgrade.huc.0xshift.dev/managed-config-snapshot"
+
 type configTypeMeta struct {
 	APIVersion string `json:"apiVersion"`
 	Kind       string `json:"kind"`
 }
 
-// ValidateConfigMapPayload ensures referenced ConfigMaps exist, are immutable,
-// not terminating, and contain valid supported YAML manifests for their role.
+// ValidateConfigMapPayload ensures referenced source ConfigMaps exist, are not terminating,
+// and contain valid supported YAML manifests for their role. Source ConfigMaps may be mutable
+// or immutable; HUC snapshots their payloads into coordinator-managed immutable ConfigMaps.
 func ValidateConfigMapPayload(cm *corev1.ConfigMap, isTuning bool) error {
 	if cm == nil {
 		return fmt.Errorf("configmap cannot be nil")
@@ -33,8 +37,8 @@ func ValidateConfigMapPayload(cm *corev1.ConfigMap, isTuning bool) error {
 	if !cm.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("referenced ConfigMap %q in namespace %q is terminating", cm.Name, cm.Namespace)
 	}
-	if cm.Immutable == nil || !*cm.Immutable {
-		return fmt.Errorf("referenced ConfigMap %q in namespace %q must set immutable: true", cm.Name, cm.Namespace)
+	if cm.Labels[ManagedConfigSnapshotLabel] == "true" {
+		return fmt.Errorf("referenced ConfigMap %q in namespace %q is a coordinator-managed snapshot (%s=true); reference the source ConfigMap instead", cm.Name, cm.Namespace, ManagedConfigSnapshotLabel)
 	}
 	if !isTuning {
 		raw, ok := cm.Data["config"]
@@ -175,18 +179,77 @@ func isSupportedTuningConfig(apiVersion, kind string) bool {
 	}
 }
 
-// ConfigMapContentDigest returns a deterministic digest of a ConfigMap's identity and payload.
+// ConfigMapContentDigest returns a deterministic SHA-256 hex digest of a ConfigMap's
+// config and tuning payloads, independent of object UID or metadata.
 func ConfigMapContentDigest(cm *corev1.ConfigMap) string {
 	if cm == nil {
 		return ""
 	}
 	h := sha256.New()
-	h.Write([]byte(cm.UID))
-	h.Write([]byte(":"))
 	h.Write([]byte(cm.Data["config"]))
-	h.Write([]byte(":"))
+	h.Write([]byte{0})
 	h.Write([]byte(cm.Data["tuning"]))
 	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+// SnapshotConfigMapName returns the deterministic HUC-managed immutable snapshot
+// ConfigMap name (<= 63 chars, DNS-1123 subdomain valid) for a source ConfigMap
+// and its content digest, isolated per HostedCluster, source name, and role.
+func SnapshotConfigMapName(clusterName, sourceName string, isTuning bool, contentDigest string) string {
+	base := strings.TrimSpace(sourceName)
+	cluster := strings.TrimSpace(clusterName)
+	if cluster != "" && base != cluster && !strings.HasPrefix(base, cluster+"-") {
+		base = cluster + "-" + base
+	}
+	if len(base) > 48 {
+		base = strings.TrimRight(base[:48], "-.")
+	}
+	if base == "" {
+		base = "cfg"
+	}
+	h := sha256.New()
+	h.Write([]byte(cluster))
+	h.Write([]byte{0})
+	h.Write([]byte(sourceName))
+	h.Write([]byte{0})
+	if isTuning {
+		h.Write([]byte("tuning"))
+	} else {
+		h.Write([]byte("config"))
+	}
+	h.Write([]byte{0})
+	h.Write([]byte(contentDigest))
+	short := fmt.Sprintf("%x", h.Sum(nil))[:10]
+	return base + "-huc-" + short
+}
+
+// ResolveNodePoolSnapshotConfig resolves the desired HUC-managed snapshot ConfigMap
+// references for a NodePool from source ConfigMap digests (sourceName -> contentDigest).
+// Nil return slices mean the field is unmanaged; a missing digest for any referenced
+// source ConfigMap marks complete=false and leaves an empty Name sentinel so callers
+// never treat an unmaterialized/missing source ConfigMap as matching live NodePool refs.
+func ResolveNodePoolSnapshotConfig(clusterName string, spec HostedClusterUpgradeSpec, groupName, poolName string, cmDigests map[string]string) (*[]corev1.LocalObjectReference, *[]corev1.LocalObjectReference, bool) {
+	srcCfg, srcTuning := ResolveNodePoolDesiredConfig(spec, groupName, poolName)
+	complete := true
+	mapRefs := func(src *[]corev1.LocalObjectReference, isTuning bool) *[]corev1.LocalObjectReference {
+		if src == nil {
+			return nil
+		}
+		out := make([]corev1.LocalObjectReference, len(*src))
+		for i, ref := range *src {
+			digest := cmDigests[ref.Name]
+			if digest == "" {
+				complete = false
+				out[i] = corev1.LocalObjectReference{Name: ""}
+				continue
+			}
+			out[i] = corev1.LocalObjectReference{
+				Name: SnapshotConfigMapName(clusterName, ref.Name, isTuning, digest),
+			}
+		}
+		return &out
+	}
+	return mapRefs(srcCfg, false), mapRefs(srcTuning, true), complete
 }
 
 // ComputePlanHash generates a canonical SHA-256 digest over release, IDMS,

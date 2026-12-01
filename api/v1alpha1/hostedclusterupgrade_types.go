@@ -122,7 +122,8 @@ type NodePoolGroupSpec struct {
 
 	// Config optionally manages NodePool.spec.config for pools in this group
 	// unless overridden for a specific pool in spec.nodePoolConfigs.
-	// Referenced ConfigMaps must exist in the HostedCluster namespace and set immutable: true.
+	// Referenced source ConfigMaps must exist in the HostedCluster namespace; HUC snapshots their
+	// payloads into immutable ConfigMaps and garbage-collects superseded snapshots after rollout.
 	// +optional
 	// +nullable
 	// +listType=atomic
@@ -131,7 +132,8 @@ type NodePoolGroupSpec struct {
 
 	// TuningConfig optionally manages NodePool.spec.tuningConfig for pools in this group
 	// unless overridden for a specific pool in spec.nodePoolConfigs.
-	// Referenced ConfigMaps must exist in the HostedCluster namespace and set immutable: true.
+	// Referenced source ConfigMaps must exist in the HostedCluster namespace; HUC snapshots their
+	// payloads into immutable ConfigMaps and garbage-collects superseded snapshots after rollout.
 	// +optional
 	// +nullable
 	// +listType=atomic
@@ -256,12 +258,12 @@ type HostedClusterUpgradeStatus struct {
 	// +kubebuilder:validation:MaxLength=64
 	CompletedPlanHash string `json:"completedPlanHash,omitempty"`
 
-	// ProtectedConfigMaps lists ConfigMap names in the HostedCluster namespace on which
-	// this coordinator may currently hold an in-use finalizer.
+	// ManagedConfigMaps lists immutable snapshot ConfigMap names in the HostedCluster namespace
+	// created by this coordinator, persisted write-ahead before creation and deleted once superseded.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=4096
-	ProtectedConfigMaps []string `json:"protectedConfigMaps,omitempty"`
+	ManagedConfigMaps []string `json:"managedConfigMaps,omitempty"`
 }
 
 type UpgradePhase string

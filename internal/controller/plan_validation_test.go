@@ -53,26 +53,56 @@ func testImmutableConfigMap(name, namespace, dataKey, content string) *corev1.Co
 	}
 }
 
+func testMutableConfigMap(name, namespace, dataKey, content string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			UID:       types.UID(name + "-uid"),
+		},
+		Data: map[string]string{
+			dataKey: content,
+		},
+	}
+}
+
 func TestPlanValidationConfigMapsAndPools(t *testing.T) {
 	validKubelet := `apiVersion: machineconfiguration.openshift.io/v1
 kind: KubeletConfig
 metadata:
-  name: test-kc
+	name: test-kc
 spec:
-  kubeletConfig:
-    evictionHard:
-      memory.available: "200Mi"`
+	kubeletConfig:
+		evictionHard:
+			memory.available: "200Mi"`
+	validKubelet = strings.ReplaceAll(validKubelet, "\t", "  ")
 
 	itmsConfig := `apiVersion: config.openshift.io/v1
 kind: ImageTagMirrorSet
 metadata:
   name: test-itms`
 
-	for _, defect := range []string{"missing configmap", "mutable configmap", "terminating configmap", "missing data key", "unsupported itms", "unknown pool in nodePoolConfigs"} {
+	t.Run("mutable configmap is accepted", func(t *testing.T) {
+		hcu := regressionHCU(upgradev1alpha1.PhasePreflightChecks)
+		np := regressionNP("workers", "")
+		cm := testMutableConfigMap("valid-cm", "clusters", "config", validKubelet)
+		hcu.Spec.NodePoolGroups = []upgradev1alpha1.NodePoolGroupSpec{
+			{Name: "default", Config: &[]corev1.LocalObjectReference{{Name: "valid-cm"}}},
+		}
+		r := &HostedClusterUpgradeReconciler{
+			Client:    &regressionClient{objects: []client.Object{hcu, regressionHC("4.20.0"), np, cm}},
+			APIReader: &regressionClient{objects: []client.Object{hcu, regressionHC("4.20.0"), np, cm}},
+		}
+		if err := r.validateUpgradePlan(context.Background(), hcu, regressionHC("4.20.0")); err != nil {
+			t.Fatalf("mutable source ConfigMap was unexpectedly rejected: %v", err)
+		}
+	})
+
+	for _, defect := range []string{"missing configmap", "terminating configmap", "missing data key", "unsupported itms", "unknown pool in nodePoolConfigs"} {
 		t.Run(defect, func(t *testing.T) {
 			hcu := regressionHCU(upgradev1alpha1.PhasePreflightChecks)
 			np := regressionNP("workers", "")
-			cm := testImmutableConfigMap("valid-cm", "clusters", "config", validKubelet)
+			cm := testMutableConfigMap("valid-cm", "clusters", "config", validKubelet)
 			hcu.Spec.NodePoolGroups = []upgradev1alpha1.NodePoolGroupSpec{
 				{Name: "default", Config: &[]corev1.LocalObjectReference{{Name: "valid-cm"}}},
 			}
@@ -80,8 +110,6 @@ metadata:
 			switch defect {
 			case "missing configmap":
 				objects = []client.Object{hcu, regressionHC("4.20.0"), np}
-			case "mutable configmap":
-				cm.Immutable = nil
 			case "terminating configmap":
 				now := metav1.NewTime(time.Now())
 				cm.DeletionTimestamp = &now
@@ -134,36 +162,30 @@ func TestComputePlanHashDeterministicAndDetectsChanges(t *testing.T) {
 	}
 }
 
-func TestConfigInUseFinalizerLifecycle(t *testing.T) {
-	validKubelet := `apiVersion: machineconfiguration.openshift.io/v1
-kind: KubeletConfig
-metadata:
-  name: test-kc
-spec:
-  kubeletConfig:
-    evictionHard:
-      memory.available: "200Mi"`
-	cmV1 := testImmutableConfigMap("cm-v1", "clusters", "config", validKubelet)
-	cmV2 := testImmutableConfigMap("cm-v2", "clusters", "config", validKubelet)
+func TestConfigSnapshotLifecycleAndDeletionPreservation(t *testing.T) {
+	cmV1 := testMutableConfigMap("cm-v1", "clusters", "config", validKubeletPayload("cm-v1", "200Mi"))
+	cmV2 := testMutableConfigMap("cm-v2", "clusters", "config", validKubeletPayload("cm-v2", "300Mi"))
 	hcu := regressionHCU(upgradev1alpha1.PhasePreflightChecks)
 	hcu.Spec.NodePoolGroups = []upgradev1alpha1.NodePoolGroupSpec{
 		{Name: "default", Config: &[]corev1.LocalObjectReference{{Name: "cm-v1"}}},
 	}
 	np := regressionNP("workers", "")
-	c := configProtectionClient(t, hcu, interceptor.Funcs{}, np, cmV1, cmV2)
+	c := configSnapshotClient(t, hcu, interceptor.Funcs{}, np, cmV1, cmV2)
 	r := &HostedClusterUpgradeReconciler{Client: c, APIReader: c}
 	ctx := context.Background()
 	key := client.ObjectKeyFromObject(hcu)
-	fin := configInUseFinalizer(hcu.Namespace, hcu.Name)
+	owner := hcu.Namespace + "/" + hcu.Name
+	snapV1 := snapshotName(hcu.Name, cmV1, false)
+	snapV2 := snapshotName(hcu.Name, cmV2, false)
 
-	// Initial protection is durable before any ConfigMap receives a finalizer.
-	if err := r.reconcileConfigProtection(ctx, hcu, false); err != nil {
+	// 1. Initial snapshot materialization
+	if _, err := r.reconcileConfigSnapshots(ctx, hcu, false); err != nil {
 		t.Fatal(err)
 	}
-	assertConfigProtection(t, c, cmV1, fin, true)
-	hcu = readProtectionInventory(t, c, key, "cm-v1")
+	assertSnapshotExists(t, c, hcu.Namespace, snapV1, owner, "cm-v1", true)
+	hcu = readManagedInventory(t, c, key, snapV1)
 
-	// A changed plan still protects the old ConfigMap while a live pool uses it.
+	// 2. Plan changes to cm-v2 while live pool still mounts snapV1: both stay in ManagedConfigMaps, even if allConverged=true!
 	hcu.Spec.NodePoolGroups[0].Config = &[]corev1.LocalObjectReference{{Name: "cm-v2"}}
 	if err := c.Update(ctx, hcu); err != nil {
 		t.Fatal(err)
@@ -171,37 +193,40 @@ spec:
 	if err := c.Get(ctx, client.ObjectKeyFromObject(np), np); err != nil {
 		t.Fatal(err)
 	}
-	if err := unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"name": "cm-v1"}}, "spec", "config"); err != nil {
+	if err := unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"name": snapV1}}, "spec", "config"); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Update(ctx, np); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.reconcileConfigProtection(ctx, hcu, false); err != nil {
+	if _, err := r.reconcileConfigSnapshots(ctx, hcu, true); err != nil {
 		t.Fatal(err)
 	}
-	assertConfigProtection(t, c, cmV1, fin, true)
-	assertConfigProtection(t, c, cmV2, fin, true)
-	hcu = readProtectionInventory(t, c, key, "cm-v1", "cm-v2")
+	assertSnapshotExists(t, c, hcu.Namespace, snapV1, owner, "cm-v1", true)
+	assertSnapshotExists(t, c, hcu.Namespace, snapV2, owner, "cm-v2", true)
 
-	// Releasing the outgoing ConfigMap also updates the durable inventory.
-	if err := unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"name": "cm-v2"}}, "spec", "config"); err != nil {
+	// 3. Once live pool moves to snapV2, GC deletes snapV1 and keeps snapV2!
+	if err := unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"name": snapV2}}, "spec", "config"); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Update(ctx, np); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.reconcileConfigProtection(ctx, hcu, true); err != nil {
+	if err := c.Get(ctx, key, hcu); err != nil {
 		t.Fatal(err)
 	}
-	assertConfigProtection(t, c, cmV1, fin, false)
-	assertConfigProtection(t, c, cmV2, fin, true)
-	hcu = readProtectionInventory(t, c, key, "cm-v2")
+	if _, err := r.reconcileConfigSnapshots(ctx, hcu, true); err != nil {
+		t.Fatal(err)
+	}
+	assertSnapshotExists(t, c, hcu.Namespace, snapV1, owner, "cm-v1", false)
+	assertSnapshotExists(t, c, hcu.Namespace, snapV2, owner, "cm-v2", true)
+	hcu = readManagedInventory(t, c, key, snapV2)
 
-	if err := r.cleanupAllConfigProtection(ctx, hcu); err != nil {
+	// 4. HCU deletion MUST preserve snapV2 while np still mounts it!
+	if err := r.cleanupUnusedConfigSnapshotsOnDelete(ctx, hcu); err != nil {
 		t.Fatal(err)
 	}
-	assertConfigProtection(t, c, cmV2, fin, false)
+	assertSnapshotExists(t, c, hcu.Namespace, snapV2, owner, "cm-v2", true)
 }
 
 type forbidListReader struct {
@@ -239,14 +264,14 @@ spec:
 	}
 }
 
-func TestCompletedUpgradeStaysHealthyWhenProtectedConfigMapIsTerminating(t *testing.T) {
+func TestHCUDeletionPreservesActiveSnapshotAndDeletesUnusedSnapshot(t *testing.T) {
 	f := newUpgradeFlow(t, false, "InPlace", 1, 1)
-	cm := testImmutableConfigMap("kc-active", "clusters", "config", validKubeletPayload("kc-active", "250Mi"))
-	createCM(f, cm)
-
-	np := f.object("NodePool", "pool-0")
-	_ = unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"name": "kc-active"}}, "spec", "config")
-	f.publish(np)
+	cmActive := testMutableConfigMap("kc-active", "clusters", "config", validKubeletPayload("kc-active", "250Mi"))
+	cmUnused := testMutableConfigMap("kc-unused", "clusters", "config", validKubeletPayload("kc-unused", "350Mi"))
+	createCM(f, cmActive)
+	createCM(f, cmUnused)
+	snapActive := snapshotName("example", cmActive, false)
+	snapUnused := snapshotName("example", cmUnused, false)
 
 	hcu := f.hcu()
 	hcu.Spec.TargetReleaseImage = regressionImage("4.20.0")
@@ -255,23 +280,76 @@ func TestCompletedUpgradeStaysHealthyWhenProtectedConfigMapIsTerminating(t *test
 		Config: &[]corev1.LocalObjectReference{{Name: "kc-active"}},
 	}}
 	f.publish(hcu)
+	f.until(upgradev1alpha1.PhaseUpgradingNodePools)
+	f.step()
+	completeConfigWorker(f, "pool-0", "kc-active-hash")
 	f.until(upgradev1alpha1.PhaseCompleted)
 
-	// External delete sets DeletionTimestamp while HUC's in-use finalizer keeps kc-active alive.
-	storedCM := &corev1.ConfigMap{}
-	f.get(storedCM, "clusters", "kc-active")
-	now := metav1.NewTime(f.clock.Now())
-	storedCM.DeletionTimestamp = &now
-	f.publish(storedCM)
-
-	// Reconcile (including a schedule update) must stay Completed, NOT flip to Blocked!
-	hcu = f.hcu()
+	// Start a change to kc-unused so snapUnused is materialized, then delete HCU before pool-0 switches!
 	future := metav1.NewTime(f.clock.Now().Add(time.Hour))
+	hcu = f.hcu()
 	hcu.Spec.NodePoolGroups[0].StartAt = &future
+	hcu.Spec.NodePoolGroups[0].Config = &[]corev1.LocalObjectReference{{Name: "kc-unused"}}
+	f.publish(hcu)
+	f.step()
+	f.until(upgradev1alpha1.PhaseUpgradingNodePools)
+
+	assertSnapshotExists(t, f.c, "clusters", snapActive, "clusters/example", "kc-active", true)
+	assertSnapshotExists(t, f.c, "clusters", snapUnused, "clusters/example", "kc-unused", true)
+
+	// Delete HCU: snapUnused MUST be deleted, while snapActive (mounted on pool-0) MUST survive!
+	hcu = f.hcu()
+	now := metav1.NewTime(f.clock.Now())
+	hcu.DeletionTimestamp = &now
 	f.publish(hcu)
 	f.step()
 
+	if len(f.hcu().Finalizers) != 0 {
+		t.Fatalf("expected HCU finalizers cleared on delete, got: %v", f.hcu().Finalizers)
+	}
+	assertSnapshotExists(t, f.c, "clusters", snapActive, "clusters/example", "kc-active", true)
+	assertSnapshotExists(t, f.c, "clusters", snapUnused, "clusters/example", "kc-unused", false)
+}
+
+func TestCompletedUpgradeTerminatingSourceConfigMapTransitionsToBlocked(t *testing.T) {
+	f := newUpgradeFlow(t, false, "InPlace", 1, 1)
+	cm := testMutableConfigMap("corp-kc", "clusters", "config", validKubeletPayload("corp-kc", "250Mi"))
+	createCM(f, cm)
+
+	hcu := f.hcu()
+	hcu.Spec.TargetReleaseImage = regressionImage("4.20.0")
+	hcu.Spec.NodePoolGroups = []upgradev1alpha1.NodePoolGroupSpec{{
+		Name:   "default",
+		Config: &[]corev1.LocalObjectReference{{Name: "corp-kc"}},
+	}}
+	f.publish(hcu)
+	f.until(upgradev1alpha1.PhaseUpgradingNodePools)
+	f.step()
+	completeConfigWorker(f, "pool-0", "corp-kc-hash")
+	f.until(upgradev1alpha1.PhaseCompleted)
+
+	// Mark referenced source ConfigMap terminating while HCU is PhaseCompleted:
+	// Reconcile must transition cleanly to PhaseBlocked instead of returning an unhandled error from case PhaseCompleted!
+	now := metav1.NewTime(f.clock.Now())
+	cm.DeletionTimestamp = &now
+	cm.Finalizers = []string{"example.com/external-hold"}
+	f.publish(cm)
+
+	f.step()
+	got := f.hcu()
+	if got.Status.Phase != upgradev1alpha1.PhaseBlocked || got.Status.PhaseBeforeBlock != upgradev1alpha1.PhaseCompleted {
+		t.Fatalf("terminating source ConfigMap on Completed upgrade did not enter PhaseBlocked (PhaseBeforeBlock=Completed): %+v", got.Status)
+	}
+	if !strings.Contains(got.Status.Message, "terminating") {
+		t.Fatalf("status message = %q, want terminating ConfigMap detail", got.Status.Message)
+	}
+
+	// Clearing termination recovers cleanly back to PhaseCompleted.
+	cm.DeletionTimestamp = nil
+	cm.Finalizers = nil
+	f.publish(cm)
+	f.step()
 	if f.hcu().Status.Phase != upgradev1alpha1.PhaseCompleted {
-		t.Fatalf("PhaseCompleted flipped to %s (%s) when protected ConfigMap had DeletionTimestamp", f.hcu().Status.Phase, f.hcu().Status.Message)
+		t.Fatalf("phase after clearing termination = %s, want Completed", f.hcu().Status.Phase)
 	}
 }

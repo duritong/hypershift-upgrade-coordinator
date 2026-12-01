@@ -11,12 +11,14 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 const controlPlaneNamespaceField = "controlPlaneNamespace"
 const nodePoolClusterField = "spec.clusterName"
+const sourceConfigMapField = "spec.sourceConfigMaps"
 
 // Only the primary HCU watch uses this filter. Own observations are refreshed by
 // RequeueAfter, not by feeding their timestamps/diagnostics back into the queue.
@@ -96,4 +98,49 @@ func (r *HostedClusterUpgradeReconciler) mapWorkerToHostedClusterUpgrade(ctx con
 	// HCP-owned workers (and deletion events after their pool disappears) still
 	// identify the control-plane namespace. Never attempt to split it.
 	return r.mapCPCToHostedClusterUpgrade(ctx, obj)
+}
+
+var sourceConfigMapPredicate = predicate.NewPredicateFuncs(func(obj client.Object) bool {
+	return obj != nil && obj.GetLabels()[configSnapshotLabel] != "true"
+})
+
+func sourceConfigMapIndex(obj client.Object) []string {
+	hcu, ok := obj.(*upgradev1.HostedClusterUpgrade)
+	if !ok || hcu == nil {
+		return nil
+	}
+	specSet := collectSpecConfigMaps(hcu.Spec)
+	if len(specSet) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(specSet))
+	for cmName := range specSet {
+		keys = append(keys, hcu.Namespace+"/"+cmName)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func (r *HostedClusterUpgradeReconciler) mapConfigMapToHostedClusterUpgrade(ctx context.Context, obj client.Object) []reconcile.Request {
+	if obj == nil || obj.GetLabels()[configSnapshotLabel] == "true" {
+		return nil
+	}
+	targetNamespace := strings.Trim(strings.TrimSpace(r.HostedClusterNamespace), "\"'")
+	if targetNamespace != "" && obj.GetNamespace() != targetNamespace {
+		return nil
+	}
+	upgrades := &upgradev1.HostedClusterUpgradeList{}
+	opts := []client.ListOption{
+		client.InNamespace(obj.GetNamespace()),
+		client.MatchingFields{sourceConfigMapField: obj.GetNamespace() + "/" + obj.GetName()},
+	}
+	if err := r.List(ctx, upgrades, opts...); err != nil {
+		log.FromContext(ctx).Error(err, "Unable to route source ConfigMap event", "namespace", obj.GetNamespace(), "name", obj.GetName())
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(upgrades.Items))
+	for _, upgrade := range upgrades.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&upgrade)})
+	}
+	return requests
 }

@@ -16,8 +16,10 @@ import (
 	. "github.com/onsi/gomega"
 	configv1 "github.com/openshift/api/config/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/rest"
 	toolscache "k8s.io/client-go/tools/cache"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -257,6 +259,168 @@ var _ = Describe("Primary upgrade event filtering", func() {
 			}
 			return fresh.ResourceVersion
 		}, 500*time.Millisecond, 25*time.Millisecond).Should(Equal(settledRV))
+	})
+
+	It("wakes a completed upgrade via metadata-only ConfigMap watch when a mutable source ConfigMap is updated in-place", func() {
+		const namespace = "source-configmap-watch"
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
+		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, ns) })
+		Expect(k8sClient.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "pull-secret"},
+			Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+		})).To(Succeed())
+
+		targetImg := regressionImage("4.20.0")
+		hc := createAndSetStatusHostedCluster(ctx, "cm-watch-cluster", namespace, targetImg)
+		createReadyControlPlane(ctx, hc)
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, hc) })
+
+		np := createAndSetStatusNodePool(ctx, "pool-0", namespace, hc.GetName(), targetImg)
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, np) })
+
+		srcCM := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "corp-kc"},
+			Data:       map[string]string{"config": validKubeletPayload("corp-kc", "200Mi")},
+		}
+		Expect(k8sClient.Create(ctx, srcCM)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, srcCM) })
+		snapV1 := snapshotName(hc.GetName(), srcCM, false)
+
+		version := fixtureCV(targetImg, "a5e99fb2-0598-4b34-9081-14236b744c16")
+		operators := fixtureOperators(targetImg)
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Header.Get("Authorization") != "Bearer observer-token" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			switch r.URL.Path {
+			case "/apis/config.openshift.io/v1/clusterversions/version":
+				_ = json.NewEncoder(w).Encode(version)
+			case "/apis/config.openshift.io/v1/clusteroperators":
+				_ = json.NewEncoder(w).Encode(configv1.ClusterOperatorList{
+					TypeMeta: metav1.TypeMeta{Kind: "ClusterOperatorList", APIVersion: "config.openshift.io/v1"},
+					ListMeta: metav1.ListMeta{ResourceVersion: "1"},
+					Items:    operators,
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		restCfg := &rest.Config{
+			Host:            server.URL,
+			TLSClientConfig: rest.TLSClientConfig{CAData: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})},
+		}
+		kubeconfigBytes, err := observerKubeconfig(restCfg, "observer-token")
+		Expect(err).NotTo(HaveOccurred())
+
+		// Match cmd/main.go exactly: DisableFor full ConfigMap objects so only PartialObjectMetadata is cached!
+		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+			Scheme: k8sClient.Scheme(),
+			Client: client.Options{Cache: &client.CacheOptions{
+				Unstructured: true,
+				DisableFor:   []client.Object{&corev1.ConfigMap{}},
+			}},
+			Metrics: metricsserver.Options{BindAddress: "0"},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		provider := &watchGuestReader{legacyGuestAccess: &legacyGuestAccess{client: mgr.GetAPIReader()}, kubeconfig: kubeconfigBytes}
+		r := &HostedClusterUpgradeReconciler{
+			Client:                 mgr.GetClient(),
+			APIReader:              mgr.GetAPIReader(),
+			Scheme:                 mgr.GetScheme(),
+			HostedClusterNamespace: namespace,
+			ReleaseResolver:        fixtureReleaseResolver{},
+			GuestAccess:            provider,
+		}
+		Expect(r.setupWithManager(mgr, "upgrade-source-cm-watch")).To(Succeed())
+		runCtx, stop := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- mgr.Start(runCtx) }()
+		defer func() { stop(); Eventually(done, 10*time.Second).Should(Receive(BeNil())) }()
+
+		u := &upgradev1.HostedClusterUpgrade{
+			ObjectMeta: metav1.ObjectMeta{Name: hc.GetName(), Namespace: namespace},
+			Spec: upgradev1.HostedClusterUpgradeSpec{
+				TargetReleaseImage: targetImg,
+				NodePoolGroups: []upgradev1.NodePoolGroupSpec{{
+					Name:   "default",
+					Config: &[]corev1.LocalObjectReference{{Name: "corp-kc"}},
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, u)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, u); clearUpgradeGauges(namespace, u.Name) })
+
+		key := client.ObjectKeyFromObject(u)
+		npKey := client.ObjectKeyFromObject(np)
+
+		// Wait for HUC to materialize snapV1 and actuate it onto pool-0
+		Eventually(func(g Gomega) {
+			freshNP := &unstructured.Unstructured{}
+			freshNP.SetGroupVersionKind(gvkNP)
+			g.Expect(k8sClient.Get(ctx, npKey, freshNP)).To(Succeed())
+			refs := extractLocalRefs(freshNP, "spec", "config")
+			g.Expect(refs).To(Equal([]corev1.LocalObjectReference{{Name: snapV1}}))
+		}, 10*time.Second, 25*time.Millisecond).Should(Succeed())
+
+		// Simulate HyperShift/CAPI completing the initial config rollout
+		Expect(k8sClient.Get(ctx, npKey, np)).To(Succeed())
+		setReadyNodePoolStatus(np, "4.20.0")
+		Expect(k8sClient.Status().Update(ctx, np)).To(Succeed())
+
+		var settledRV string
+		Eventually(func(g Gomega) {
+			fresh := &upgradev1.HostedClusterUpgrade{}
+			g.Expect(k8sClient.Get(ctx, key, fresh)).To(Succeed())
+			g.Expect(fresh.Status.Phase).To(Equal(upgradev1.PhaseCompleted))
+			g.Expect(fresh.Status.CompletionTime).NotTo(BeNil())
+			g.Expect(fresh.Status.ManagedConfigMaps).To(Equal([]string{snapV1}))
+			settledRV = fresh.ResourceVersion
+		}, 10*time.Second, 25*time.Millisecond).Should(Succeed())
+
+		// Ensure snapshot creation/status did not trigger a self-requeue loop
+		Consistently(func() string {
+			fresh := &upgradev1.HostedClusterUpgrade{}
+			if k8sClient.Get(ctx, key, fresh) != nil {
+				return ""
+			}
+			return fresh.ResourceVersion
+		}, 300*time.Millisecond, 25*time.Millisecond).Should(Equal(settledRV))
+
+		// Mutate the mutable source ConfigMap in-place without touching HCU!
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(srcCM), srcCM)).To(Succeed())
+		srcCM.Data["config"] = validKubeletPayload("corp-kc", "450Mi")
+		Expect(k8sClient.Update(ctx, srcCM)).To(Succeed())
+		snapV2 := snapshotName(hc.GetName(), srcCM, false)
+		Expect(snapV2).NotTo(Equal(snapV1))
+
+		// Metadata-only watch wakes PhaseCompleted immediately (RequeueAfter is 0 in PhaseCompleted)
+		Eventually(func(g Gomega) {
+			freshNP := &unstructured.Unstructured{}
+			freshNP.SetGroupVersionKind(gvkNP)
+			g.Expect(k8sClient.Get(ctx, npKey, freshNP)).To(Succeed())
+			refs := extractLocalRefs(freshNP, "spec", "config")
+			g.Expect(refs).To(Equal([]corev1.LocalObjectReference{{Name: snapV2}}))
+		}, 5*time.Second, 25*time.Millisecond).Should(Succeed())
+
+		// Complete worker rollout on snapV2 -> old snapshot snapV1 is garbage-collected!
+		Expect(k8sClient.Get(ctx, npKey, np)).To(Succeed())
+		setReadyNodePoolStatus(np, "4.20.0")
+		Expect(k8sClient.Status().Update(ctx, np)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			fresh := &upgradev1.HostedClusterUpgrade{}
+			g.Expect(k8sClient.Get(ctx, key, fresh)).To(Succeed())
+			g.Expect(fresh.Status.Phase).To(Equal(upgradev1.PhaseCompleted))
+			g.Expect(fresh.Status.CompletionTime).NotTo(BeNil())
+			g.Expect(fresh.Status.ManagedConfigMaps).To(Equal([]string{snapV2}))
+			err := k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: snapV1}, &corev1.ConfigMap{})
+			g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		}, 10*time.Second, 25*time.Millisecond).Should(Succeed())
 	})
 })
 

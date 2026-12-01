@@ -802,7 +802,7 @@ var _ = Describe("HostedClusterUpgrade Webhook validations", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("not found"))
 
-			// 2. Mutable ConfigMap -> rejected
+			// 2. Mutable source ConfigMap with valid payload -> accepted (HUC snapshots it into immutable copy)
 			cmMutable := &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Namespace: nsName, Name: "cm-mutable"},
 				Data: map[string]string{
@@ -814,10 +814,27 @@ var _ = Describe("HostedClusterUpgrade Webhook validations", func() {
 
 			hcuMutable := hcuMissing.DeepCopy()
 			hcuMutable.Spec.NodePoolGroups[0].Config = &[]corev1.LocalObjectReference{{Name: "cm-mutable"}}
-			err = k8sClient.Create(ctx, hcuMutable)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("immutable: true"))
+			Expect(k8sClient.Create(ctx, hcuMutable)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, hcuMutable)).To(Succeed())
 
+			// 2b. HUC-managed snapshot ConfigMap -> rejected at admission
+			cmSnap := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: nsName,
+					Name:      "cm-snapshot-huc-1234567890",
+					Labels:    map[string]string{ManagedConfigSnapshotLabel: "true"},
+				},
+				Data: map[string]string{
+					"config": "apiVersion: machineconfiguration.openshift.io/v1\nkind: KubeletConfig\nmetadata:\n  name: kc\n",
+				},
+			}
+			Expect(k8sClient.Create(ctx, cmSnap)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, cmSnap) }()
+			hcuSnap := hcuMissing.DeepCopy()
+			hcuSnap.Spec.NodePoolGroups[0].Config = &[]corev1.LocalObjectReference{{Name: cmSnap.Name}}
+			err = k8sClient.Create(ctx, hcuSnap)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(ManagedConfigSnapshotLabel))
 			// 3. Invalid ConfigMap payload -> rejected
 			immutable := true
 			cmInvalid := &corev1.ConfigMap{

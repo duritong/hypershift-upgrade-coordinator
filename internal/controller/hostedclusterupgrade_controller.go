@@ -234,7 +234,7 @@ func init() {
 //+kubebuilder:rbac:groups=hypershift.openshift.io,resources=hostedcontrolplanes,verbs=get;list;watch
 //+kubebuilder:rbac:groups="",resources=pods;pods/log,verbs=get;list
 //+kubebuilder:rbac:groups="",resources=secrets,verbs=get
-//+kubebuilder:rbac:groups="",resources=configmaps,verbs=get;update;patch
+//+kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;delete
 //+kubebuilder:rbac:groups=config.openshift.io,resources=imagedigestmirrorsets,verbs=get;list;watch
 //+kubebuilder:rbac:groups=operator.openshift.io,resources=imagecontentsourcepolicies,verbs=get;list;watch
 //+kubebuilder:rbac:groups=cluster.x-k8s.io,resources=machinedeployments;machinesets;machines,verbs=get;list;watch
@@ -289,7 +289,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 					}
 				}
 			}
-			if err := r.cleanupAllConfigProtection(ctx, hcu); err != nil {
+			if err := r.cleanupUnusedConfigSnapshotsOnDelete(ctx, hcu); err != nil {
 				return ctrl.Result{}, err
 			}
 			controllerutil.RemoveFinalizer(hcu, workerLocksFinalizer)
@@ -524,27 +524,12 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 			}
 			hcu.Status = upgradev1alpha1.HostedClusterUpgradeStatus{
 				GuestAccess: access, Conditions: foreign,
-				ProtectedConfigMaps:  hcu.Status.ProtectedConfigMaps,
+				ManagedConfigMaps:    hcu.Status.ManagedConfigMaps,
 				TargetReleaseSummary: upgradev1alpha1.FormatShortReleaseImage(hcu.Spec.TargetReleaseImage),
 			}
 			_, hcu.Status.InitialVersion = GetHostedClusterCurrentRelease(uHC)
 		} else if hcu.Status.CompletedPlanHash == "" {
 			hcu.Status.CompletedPlanHash = currentPlanHash
-		}
-	}
-	if hcu.Status.Phase != upgradev1alpha1.PhaseCompleted {
-		if err := r.reconcileConfigProtection(ctx, hcu, false); err != nil {
-			markUpgradeBlocked(hcu)
-			hcu.Status.Message = fmt.Sprintf("ConfigMap protection blocked: %v", err)
-			clearStalePreActuationQuiescenceBlockers(hcu, r.now())
-			r.updateConditions(hcu)
-			r.exposePhaseMetrics(ctx, hcu, uHC)
-			if !reflect.DeepEqual(originalStatus, &hcu.Status) {
-				if statusErr := r.persistUpgradeStatus(ctx, hcu); statusErr != nil {
-					return ctrl.Result{}, statusErr
-				}
-			}
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 		}
 	}
 	if hcu.Status.Phase == "" {
@@ -592,6 +577,14 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 		if isInstalling {
 			hcu.Status.Phase = upgradev1alpha1.PhaseInstalling
 			hcu.Status.Message = "HostedCluster is currently in initial installation. Waiting for completion."
+			break
+		}
+
+		if _, err := r.reconcileConfigSnapshots(ctx, hcu, false); err != nil {
+			reqLogger.Error(err, "Failed to reconcile ConfigMap snapshots during preflight")
+			markUpgradeBlocked(hcu)
+			hcu.Status.Message = fmt.Sprintf("ConfigMap snapshot blocked: %v", err)
+			metricFailedTotal.WithLabelValues(hcu.Namespace, hcu.Name, "", "", "ConfigSnapshotBlocked").Inc()
 			break
 		}
 
@@ -959,7 +952,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 		}
 
 	case upgradev1alpha1.PhaseCompleted:
-		if err := r.reconcileConfigProtection(ctx, hcu, true); err != nil {
+		if _, err := r.reconcileConfigSnapshots(ctx, hcu, true); err != nil {
 			return ctrl.Result{}, err
 		}
 		hcu.Status.Message = "All upgrade steps successfully verified and completed."
@@ -1208,6 +1201,7 @@ func (r *HostedClusterUpgradeReconciler) exposePhaseMetrics(ctx context.Context,
 		metricAggregatedNodeRolloutRatio.DeletePartialMatch(labels)
 		livePools := make(map[string]bool)
 		var total, updated, ready int32
+		cmDigests, digestErr := r.specPlanDigests(ctx, hcu)
 		for _, np := range pools.Items {
 			cluster, _, _ := unstructured.NestedString(np.Object, "spec", "clusterName")
 			if cluster != hcu.Name {
@@ -1220,7 +1214,7 @@ func (r *HostedClusterUpgradeReconciler) exposePhaseMetrics(ctx context.Context,
 				cp := *s
 				schedStart = &cp
 			}
-			assessment, assessmentErr := r.assessWorkerForPlan(ctx, hcu, &np)
+			assessment, assessmentErr := r.assessWorkerForPlan(ctx, hcu, &np, cmDigests, digestErr)
 			replicas, upgraded, readyNodes := assessment.total, assessment.updated, assessment.ready
 			total += replicas
 			updated += upgraded
@@ -1254,6 +1248,8 @@ func (r *HostedClusterUpgradeReconciler) exposePhaseMetrics(ctx context.Context,
 							Draining:     d,
 							DrainBlocked: b,
 						}
+					} else {
+						status.Nodes.Updated = 0
 					}
 					// Retire recovered rollout state even when an earlier control-plane
 					// gate short-circuited, but retain ownership until positive quiescence.
@@ -1473,7 +1469,8 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 	}
 
 	reqLogger.Info("Retrieved associated NodePools", "totalCount", len(clusterNodePools))
-	if err := r.reconcileConfigProtection(ctx, hcu, false); err != nil {
+	cmDigests, err := r.reconcileConfigSnapshots(ctx, hcu, false)
+	if err != nil {
 		return false, 0, err
 	}
 
@@ -1489,8 +1486,13 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 		}
 		hcu.Status.NodePoolStatuses = nil
 		hcu.Status.AggregatedNodeStatus = upgradev1alpha1.NodeStatusSummary{}
-		if err := r.completeConfigurationPlan(ctx, hcu); err != nil {
+		completed, err := r.completeConfigurationPlan(ctx, hcu, cmDigests)
+		if err != nil {
 			return false, 0, err
+		}
+		if !completed {
+			hcu.Status.Message = "Referenced ConfigMap content changed during completion check; re-evaluating upgrade plan."
+			return true, 5 * time.Second, nil
 		}
 		hcu.Status.Phase = upgradev1alpha1.PhaseCompleted
 		hcu.Status.Message = "No NodePools associated with this HostedCluster. Upgrade complete."
@@ -1512,10 +1514,10 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 		}
 	}
 
-	clearRevertedMirrorRolloutBaselines(hcu, uHC, clusterNodePools)
+	clearRevertedMirrorRolloutBaselines(hcu, uHC, clusterNodePools, cmDigests)
 	assessments := make(map[string]workerAssessment, len(clusterNodePools))
 	for _, np := range clusterNodePools {
-		a, err := r.assessWorkerForPlan(ctx, hcu, &np)
+		a, err := r.assessWorkerForPlan(ctx, hcu, &np, cmDigests, nil)
 		if err != nil {
 			return false, 0, err
 		}
@@ -1616,6 +1618,7 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 	// external rollout is not cancelled by writing a lock, and must not be queued
 	// as if it were idle. Unknown evidence is conservatively outstanding work.
 	externalWork := make(map[string]string)
+	settledPriorConfig := make(map[string]bool)
 	cpPrerequisiteErr := r.verifyControlPlane(ctx, hcu, uHC, targetReleaseImage)
 	for group, pools := range groupPoolsMap {
 		for i := range pools {
@@ -1626,20 +1629,37 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 					started = true
 				}
 			}
-			if started || assessments[np.name].complete {
+			if assessments[np.name].complete {
 				continue
 			}
-			if np.pauseErr != nil {
-				externalWork[np.name] = np.pauseErr.Error()
-				continue
-			}
-			q, err := r.assessWorkerQuiescence(ctx, hcu, &np.object)
-			if err != nil {
-				return false, 0, err
-			}
-			if !q.complete {
-				externalWork[np.name] = q.reason
-				continue
+			if started {
+				npSpecRelease, _, _ := unstructured.NestedString(np.object.Object, "spec", "release", "image")
+				desiredConfig, desiredTuningConfig, configComplete := upgradev1alpha1.ResolveNodePoolSnapshotConfig(hcu.Name, hcu.Spec, group, np.name, cmDigests)
+				needsConfigUpdate := !configComplete || npConfigNeedsUpdate(&np.object, desiredConfig, desiredTuningConfig)
+				if npSpecRelease != targetReleaseImage || !needsConfigUpdate || np.pauseErr != nil {
+					continue
+				}
+				q, err := r.assessWorkerQuiescence(ctx, hcu, &np.object)
+				if err != nil {
+					return false, 0, err
+				}
+				if !q.complete {
+					continue
+				}
+				settledPriorConfig[np.name] = true
+			} else {
+				if np.pauseErr != nil {
+					externalWork[np.name] = np.pauseErr.Error()
+					continue
+				}
+				q, err := r.assessWorkerQuiescence(ctx, hcu, &np.object)
+				if err != nil {
+					return false, 0, err
+				}
+				if !q.complete {
+					externalWork[np.name] = q.reason
+					continue
+				}
 			}
 			if cpPrerequisiteErr == nil && !np.ownedLock && !strings.EqualFold(strings.TrimSpace(np.pausedUntil), "true") {
 				pause, _, _ := nodePoolPause(&np.object, hcu)
@@ -1713,6 +1733,9 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 					}
 				}
 			}
+			if settledPriorConfig[np.name] {
+				started = false
+			}
 			if !done && (started || externalWork[np.name] != "" || (image == targetReleaseImage && !np.ownedLock && !np.paused)) {
 				reserved[np.name] = true
 				activeUpgrades++
@@ -1753,6 +1776,12 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 			if oldWork[np.name] == "" && hcuStatuses[idx].TargetReleaseImage != targetReleaseImage {
 				startTime = nil
 			}
+			if settledPriorConfig[np.name] {
+				startTime = nil
+				if hcuStatuses[idx].BaselineRolloutConfig == "" {
+					hcuStatuses[idx].ConfigRollout = false
+				}
+			}
 			assessment := assessments[np.name]
 			replicas, updatedReplicas, readyReplicas := assessment.total, assessment.updated, assessment.ready
 
@@ -1772,8 +1801,8 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 
 			reqLogger.Info("Evaluating NodePool specs", "name", np.name, "group", grpName, "npVer", npVer, "targetVer", targetVer, "pausedUntil", np.pausedUntil)
 
-			desiredConfig, desiredTuningConfig := upgradev1alpha1.ResolveNodePoolDesiredConfig(hcu.Spec, grpName, np.name)
-			needsConfigUpdate := npConfigNeedsUpdate(&np.object, desiredConfig, desiredTuningConfig)
+			desiredConfig, desiredTuningConfig, configComplete := upgradev1alpha1.ResolveNodePoolSnapshotConfig(hcu.Name, hcu.Spec, grpName, np.name, cmDigests)
+			needsConfigUpdate := !configComplete || npConfigNeedsUpdate(&np.object, desiredConfig, desiredTuningConfig)
 
 			// Completion requires the expected version, desired config, and every desired node updated and ready.
 			isUpgraded := assessment.complete && !needsConfigUpdate
@@ -1839,8 +1868,17 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 				blockers = append(blockers, fmt.Sprintf("Cluster health degraded: %v", preflightErr))
 				groupCompleted = false
 			} else if !priorGroupsCompleted {
-				// Prior group is not yet completed. Hold queue.
-				phase = "WaitingForGroup"
+				if reserved[np.name] && npSpecRelease == targetReleaseImage && !np.ownedLock && !np.paused {
+					// Keep reporting Upgrading while an already-delegated rollout in this
+					// later group finishes before yielding to the re-opened earlier group.
+					phase = "Upgrading"
+					if assessment.reason != "" {
+						blockers = append(blockers, assessment.reason)
+					}
+				} else {
+					// Prior group is not yet completed. Hold queue.
+					phase = "WaitingForGroup"
+				}
 				groupCompleted = false
 			} else {
 				// Evaluate StartAt schedule
@@ -1875,6 +1913,9 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 							actuated := npSpecRelease != targetReleaseImage || np.pausedUntil == "true" || needsConfigUpdate
 							reqLogger.Info("Triggering upgrade rollout on NodePool", "name", np.name, "targetImage", targetReleaseImage)
 							_ = unstructured.SetNestedField(np.object.Object, targetReleaseImage, "spec", "release", "image")
+							if !configComplete {
+								return false, 0, fmt.Errorf("incomplete ConfigMap snapshot digests for NodePool %q", np.name)
+							}
 							applyNodePoolDesiredConfig(&np.object, desiredConfig, desiredTuningConfig)
 							prevPoolStatus := hcuStatuses[idx]
 							if needsConfigUpdate {
@@ -2011,8 +2052,13 @@ func (r *HostedClusterUpgradeReconciler) reconcileNodePools(ctx context.Context,
 			hcu.Status.Message = "NodePools complete; " + err.Error()
 			return true, 10 * time.Second, nil
 		}
-		if err := r.completeConfigurationPlan(ctx, hcu); err != nil {
+		completed, err := r.completeConfigurationPlan(ctx, hcu, cmDigests)
+		if err != nil {
 			return false, 0, err
+		}
+		if !completed {
+			hcu.Status.Message = "Referenced ConfigMap content changed during completion check; re-evaluating worker configuration."
+			return true, 5 * time.Second, nil
 		}
 		hcu.Status.Phase = upgradev1alpha1.PhaseCompleted
 		hcu.Status.NodeBlockersSummary = "None"
@@ -2077,6 +2123,9 @@ func (r *HostedClusterUpgradeReconciler) setupWithManager(mgr ctrl.Manager, name
 	}); err != nil {
 		return err
 	}
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &upgradev1alpha1.HostedClusterUpgrade{}, sourceConfigMapField, sourceConfigMapIndex); err != nil {
+		return err
+	}
 	uCPC := &unstructured.Unstructured{}
 	uCPC.SetGroupVersionKind(gvkCPC)
 
@@ -2119,6 +2168,12 @@ func (r *HostedClusterUpgradeReconciler) setupWithManager(mgr ctrl.Manager, name
 		Watches(
 			uNP,
 			handler.EnqueueRequestsFromMapFunc(r.mapNodePoolToHostedClusterUpgrade),
+		).
+		Watches(
+			&metav1.PartialObjectMetadata{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"}},
+			handler.EnqueueRequestsFromMapFunc(r.mapConfigMapToHostedClusterUpgrade),
+			builder.OnlyMetadata,
+			builder.WithPredicates(sourceConfigMapPredicate),
 		).
 		// A slow guest must not occupy the only fleet worker. The workqueue
 		// still serializes reconciliations for each individual HCU key.

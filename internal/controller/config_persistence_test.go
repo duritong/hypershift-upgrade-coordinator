@@ -3,29 +3,37 @@ package controller
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	upgradev1alpha1 "github.com/duritong/hypershift-upgrade-coordinator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 type failingConfigMutationClient struct {
 	client.Client
-	failPatch bool
-	failHC    bool
+	failCreate bool
+	failDelete bool
+	failHC     bool
 }
 
-func (c *failingConfigMutationClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-	if _, ok := obj.(*corev1.ConfigMap); ok && c.failPatch {
-		return errors.New("injected ConfigMap patch failure")
+func (c *failingConfigMutationClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if _, ok := obj.(*corev1.ConfigMap); ok && c.failCreate {
+		return errors.New("injected ConfigMap create failure")
 	}
-	return c.Client.Patch(ctx, obj, patch, opts...)
+	return c.Client.Create(ctx, obj, opts...)
+}
+func (c *failingConfigMutationClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if _, ok := obj.(*corev1.ConfigMap); ok && c.failDelete {
+		return errors.New("injected ConfigMap delete failure")
+	}
+	return c.Client.Delete(ctx, obj, opts...)
 }
 func (c *failingConfigMutationClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
 	if u, ok := obj.(*unstructured.Unstructured); ok && u.GetKind() == "HostedCluster" && c.failHC {
@@ -34,48 +42,75 @@ func (c *failingConfigMutationClient) Update(ctx context.Context, obj client.Obj
 	return c.Client.Update(ctx, obj, opts...)
 }
 
-func TestConfigProtectionErrorsBlockActuationAndCompletion(t *testing.T) {
-	for _, action := range []string{"attach", "remove"} {
+func TestConfigSnapshotErrorsBlockActuationAndCompletion(t *testing.T) {
+	for _, action := range []string{"create", "delete"} {
 		t.Run(action, func(t *testing.T) {
 			f := newUpgradeFlow(t, false, "InPlace", 1, 1)
 			hcu := f.hcu()
 			hcu.Spec.TargetReleaseImage = regressionImage("4.20.0")
-			cm := testImmutableConfigMap("config", "clusters", "config", validKubeletPayload("config", "300Mi"))
-			if action == "attach" {
+			cm := testMutableConfigMap("config", "clusters", "config", validKubeletPayload("config", "300Mi"))
+			createCM(f, cm)
+			wantSnap := snapshotName("example", cm, false)
+			const staleSnapName = "example-stale-huc-0000000000"
+			if action == "create" {
 				hcu.Spec.NodePoolGroups = []upgradev1alpha1.NodePoolGroupSpec{{Name: "default", Config: &[]corev1.LocalObjectReference{{Name: "config"}}}}
 			} else {
-				hcu.Status.ProtectedConfigMaps = []string{cm.Name}
-				cm.Finalizers = []string{configInUseFinalizer(hcu.Namespace, hcu.Name)}
+				immutable := true
+				staleSnap := &corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        staleSnapName,
+						Namespace:   "clusters",
+						Labels:      map[string]string{configSnapshotLabel: "true"},
+						Annotations: map[string]string{configSnapshotOwnerAnnotation: "clusters/example", configSnapshotSourceAnnotation: "stale"},
+					},
+					Immutable: &immutable,
+					Data:      map[string]string{"config": cm.Data["config"]},
+				}
+				createCM(f, staleSnap)
+				hcu.Status.ManagedConfigMaps = []string{staleSnap.Name}
 			}
-			createCM(f, cm)
 			f.publish(hcu)
-			if action == "remove" {
+			if action == "create" {
+				f.until(upgradev1alpha1.PhasePreflightChecks)
+			} else {
 				f.until(upgradev1alpha1.PhaseUpgradingNodePools)
 			}
-			failing := &failingConfigMutationClient{Client: f.c, failPatch: true}
+			failing := &failingConfigMutationClient{
+				Client:     f.c,
+				failCreate: action == "create",
+				failDelete: action == "delete",
+			}
 			f.r.Client = failing
 			f.step()
 			got := f.hcu()
 			if got.Status.Phase != upgradev1alpha1.PhaseBlocked || got.Status.CompletedPlanHash != "" {
-				t.Fatalf("protection error certified completion: %+v", got.Status)
+				t.Fatalf("snapshot error certified completion: %+v", got.Status)
 			}
 			if refs := extractLocalRefs(f.object("NodePool", "pool-0"), "spec", "config"); len(refs) != 0 {
-				t.Fatalf("actuated despite failed protection: %v", refs)
+				t.Fatalf("actuated despite failed snapshot creation: %v", refs)
 			}
-			if len(got.Status.ProtectedConfigMaps) != 1 {
+			if len(got.Status.ManagedConfigMaps) != 1 {
 				t.Fatalf("lost retry inventory: %+v", got.Status)
 			}
-			failing.failPatch = false
-			if action == "attach" {
+			if action == "create" {
+				assertSnapshotExists(t, f.c, "clusters", wantSnap, "clusters/example", "config", false)
+			} else {
+				assertSnapshotExists(t, f.c, "clusters", staleSnapName, "clusters/example", "stale", true)
+			}
+			failing.failCreate = false
+			failing.failDelete = false
+			if action == "create" {
 				f.until(upgradev1alpha1.PhaseUpgradingNodePools)
 				f.step()
 				completeConfigWorker(f, "pool-0", "configured")
 				f.until(upgradev1alpha1.PhaseCompleted)
+				assertSnapshotExists(t, f.c, "clusters", wantSnap, "clusters/example", "config", true)
 			} else {
 				f.until(upgradev1alpha1.PhaseCompleted)
+				assertSnapshotExists(t, f.c, "clusters", staleSnapName, "clusters/example", "stale", false)
 			}
-			if action == "remove" && len(f.hcu().Status.ProtectedConfigMaps) != 0 {
-				t.Fatal("cleanup did not retry")
+			if action == "delete" && len(f.hcu().Status.ManagedConfigMaps) != 0 {
+				t.Fatal("snapshot GC did not retry")
 			}
 		})
 	}
@@ -111,12 +146,13 @@ func TestMirrorBaselineSurvivesFailedHostedClusterWrite(t *testing.T) {
 	}
 }
 
-func TestUnmanagedBrownfieldConfigMapsAreNotFinalized(t *testing.T) {
+func TestUnmanagedBrownfieldConfigMapsAreUntouched(t *testing.T) {
 	f := newUpgradeFlow(t, false, "InPlace", 1, 1)
-	brownfieldCM := testImmutableConfigMap("user-owned-cm", "clusters", "config", validKubeletPayload("user-owned-cm", "250Mi"))
-	managedTuning := testImmutableConfigMap("managed-tuned", "clusters", "tuning", "apiVersion: tuned.openshift.io/v1\nkind: Tuned\nmetadata:\n  name: workers\n")
+	brownfieldCM := testMutableConfigMap("user-owned-cm", "clusters", "config", validKubeletPayload("user-owned-cm", "250Mi"))
+	managedTuning := testMutableConfigMap("managed-tuned", "clusters", "tuning", "apiVersion: tuned.openshift.io/v1\nkind: Tuned\nmetadata:\n  name: workers\n")
 	createCM(f, brownfieldCM)
 	createCM(f, managedTuning)
+	wantTuningSnap := snapshotName("example", managedTuning, true)
 
 	np := f.object("NodePool", "pool-0")
 	_ = unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"name": "user-owned-cm"}}, "spec", "config")
@@ -135,16 +171,27 @@ func TestUnmanagedBrownfieldConfigMapsAreNotFinalized(t *testing.T) {
 	f.until(upgradev1alpha1.PhaseUpgradingNodePools)
 	f.step()
 
-	fin := configInUseFinalizer(hcu.Namespace, hcu.Name)
 	gotBrownfield := &corev1.ConfigMap{}
 	f.get(gotBrownfield, "clusters", "user-owned-cm")
-	if controllerutil.ContainsFinalizer(gotBrownfield, fin) {
-		t.Fatal("unmanaged brownfield ConfigMap must not receive HUC in-use finalizer")
+	if len(gotBrownfield.Finalizers) != 0 {
+		t.Fatalf("unmanaged brownfield ConfigMap must not be mutated: %v", gotBrownfield.Finalizers)
 	}
-	gotManaged := &corev1.ConfigMap{}
-	f.get(gotManaged, "clusters", "managed-tuned")
-	if !controllerutil.ContainsFinalizer(gotManaged, fin) {
-		t.Fatal("HUC-managed tuning ConfigMap must receive HUC in-use finalizer")
+	gotManagedSrc := &corev1.ConfigMap{}
+	f.get(gotManagedSrc, "clusters", "managed-tuned")
+	if len(gotManagedSrc.Finalizers) != 0 {
+		t.Fatalf("source tuning ConfigMap must not receive finalizers: %v", gotManagedSrc.Finalizers)
+	}
+	gotSnap := &corev1.ConfigMap{}
+	f.get(gotSnap, "clusters", wantTuningSnap)
+	if gotSnap.Immutable == nil || !*gotSnap.Immutable || len(gotSnap.Data) != 1 || gotSnap.Data["tuning"] == "" {
+		t.Fatalf("invalid tuning snapshot ConfigMap: %+v", gotSnap)
+	}
+	np = f.object("NodePool", "pool-0")
+	if cfgRefs := extractLocalRefs(np, "spec", "config"); len(cfgRefs) != 1 || cfgRefs[0].Name != "user-owned-cm" {
+		t.Fatalf("brownfield spec.config was overwritten: %v", cfgRefs)
+	}
+	if tuningRefs := extractLocalRefs(np, "spec", "tuningConfig"); len(tuningRefs) != 1 || tuningRefs[0].Name != wantTuningSnap {
+		t.Fatalf("spec.tuningConfig = %v, want [%s]", tuningRefs, wantTuningSnap)
 	}
 
 	// Tuned sysctl-only change converges without changing workerCurrentRolloutConfig!
@@ -156,21 +203,56 @@ func TestUnmanagedBrownfieldConfigMapsAreNotFinalized(t *testing.T) {
 	f.publish(np)
 
 	f.until(upgradev1alpha1.PhaseCompleted)
+	if got := f.hcu().Status.ManagedConfigMaps; len(got) != 1 || got[0] != wantTuningSnap {
+		t.Fatalf("managedConfigMaps = %v, want [%s]", got, wantTuningSnap)
+	}
 }
 
-func TestConfigProtectionAttachesBeforeControlPlanePhase(t *testing.T) {
+func TestConfigSnapshotsMaterializeBeforeCPPhaseAndSkipWhilePaused(t *testing.T) {
 	f := newUpgradeFlow(t, false, "Replace", 1, 1)
-	cmOld := testImmutableConfigMap("kc-old", "clusters", "config", validKubeletPayload("kc-old", "200Mi"))
-	cmNew := testImmutableConfigMap("kc-new", "clusters", "config", validKubeletPayload("kc-new", "300Mi"))
-	createCM(f, cmOld)
+	cmNew := testMutableConfigMap("kc-new", "clusters", "config", validKubeletPayload("kc-new", "300Mi"))
 	createCM(f, cmNew)
+	wantSnap := snapshotName("example", cmNew, false)
 
+	immutable := true
+	liveOwnedSnap := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "example-kc-old-huc-1111111111",
+			Namespace:   "clusters",
+			Labels:      map[string]string{configSnapshotLabel: "true"},
+			Annotations: map[string]string{configSnapshotOwnerAnnotation: "clusters/example", configSnapshotSourceAnnotation: "kc-old"},
+		},
+		Immutable: &immutable,
+		Data:      map[string]string{"config": validKubeletPayload("kc-old", "200Mi")},
+	}
+	unlabelledLiveCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "unlabelled-live-cm",
+			Namespace:   "clusters",
+			Annotations: map[string]string{configSnapshotOwnerAnnotation: "clusters/example"},
+		},
+		Immutable: &immutable,
+		Data:      map[string]string{"tuning": "apiVersion: tuned.openshift.io/v1\nkind: Tuned\nmetadata:\n  name: workers\n"},
+	}
+	createCM(f, liveOwnedSnap)
+	createCM(f, unlabelledLiveCM)
 	np := f.object("NodePool", "pool-0")
-	_ = unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"name": "kc-old"}}, "spec", "config")
+	_ = unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"name": liveOwnedSnap.Name}}, "spec", "config")
+	_ = unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"name": unlabelledLiveCM.Name}}, "spec", "tuningConfig")
+	conds, _, _ := unstructured.NestedSlice(np.Object, "status", "conditions")
+	conds = append(conds, map[string]interface{}{
+		"type":               "ValidTuningConfig",
+		"status":             "True",
+		"observedGeneration": np.GetGeneration(),
+		"reason":             "AsExpected",
+	})
+	_ = unstructured.SetNestedSlice(np.Object, conds, "status", "conditions")
 	f.publish(np)
 
 	future := metav1.NewTime(f.clock.Now().Add(2 * time.Hour))
+	paused := "true"
 	hcu := f.hcu()
+	hcu.Spec.PausedUntil = &paused
 	hcu.Spec.ControlPlane.StartAt = &future
 	hcu.Spec.NodePoolGroups = []upgradev1alpha1.NodePoolGroupSpec{{
 		Name:   "default",
@@ -178,25 +260,37 @@ func TestConfigProtectionAttachesBeforeControlPlanePhase(t *testing.T) {
 	}}
 	f.publish(hcu)
 
+	// While Paused, zero downstream writes or snapshots are materialized and ManagedConfigMaps stays empty!
+	writesBefore := f.c.writes
+	f.step()
+	if f.c.writes != writesBefore {
+		t.Fatalf("downstream writes occurred while paused: %d", f.c.writes-writesBefore)
+	}
+	if f.hcu().Status.Phase != upgradev1alpha1.PhasePaused || len(f.hcu().Status.ManagedConfigMaps) != 0 {
+		t.Fatalf("unexpected state while paused: %+v", f.hcu().Status)
+	}
+	if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: "clusters", Name: wantSnap}, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("snapshot materialized while coordinator was paused: %v", err)
+	}
+
+	// Unpause: snapshot materializes and live HUC-owned snapshot is adopted in PreflightChecks before PendingSchedule / CP rollout!
+	hcu = f.hcu()
+	hcu.Spec.PausedUntil = nil
+	f.publish(hcu)
 	f.until(upgradev1alpha1.PhasePendingSchedule)
-	fin := configInUseFinalizer(hcu.Namespace, hcu.Name)
-	for _, name := range []string{"kc-old", "kc-new"} {
-		got := &corev1.ConfigMap{}
-		f.get(got, "clusters", name)
-		if !controllerutil.ContainsFinalizer(got, fin) {
-			t.Fatalf("ConfigMap %q was left unprotected during PendingSchedule before CP rollout", name)
-		}
+	assertSnapshotExists(t, f.c, "clusters", wantSnap, "clusters/example", "kc-new", true)
+	wantInv := []string{liveOwnedSnap.Name, wantSnap}
+	slices.Sort(wantInv)
+	if inv := f.hcu().Status.ManagedConfigMaps; !slices.Equal(inv, wantInv) {
+		t.Fatalf("managedConfigMaps = %v, want %v (must adopt labelled live snapshot and ignore unlabelled CM)", inv, wantInv)
 	}
 }
 
 func TestNewNodePoolOnCompletedClusterReceivesManagedConfig(t *testing.T) {
 	f := newUpgradeFlow(t, false, "InPlace", 1, 1)
-	cm := testImmutableConfigMap("group-kc", "clusters", "config", validKubeletPayload("group-kc", "300Mi"))
+	cm := testMutableConfigMap("group-kc", "clusters", "config", validKubeletPayload("group-kc", "300Mi"))
 	createCM(f, cm)
-
-	np0 := f.object("NodePool", "pool-0")
-	_ = unstructured.SetNestedSlice(np0.Object, []interface{}{map[string]interface{}{"name": "group-kc"}}, "spec", "config")
-	f.publish(np0)
+	wantSnap := snapshotName("example", cm, false)
 
 	hcu := f.hcu()
 	hcu.Spec.TargetReleaseImage = regressionImage("4.20.0")
@@ -205,9 +299,12 @@ func TestNewNodePoolOnCompletedClusterReceivesManagedConfig(t *testing.T) {
 		Config: &[]corev1.LocalObjectReference{{Name: "group-kc"}},
 	}}
 	f.publish(hcu)
+	f.until(upgradev1alpha1.PhaseUpgradingNodePools)
+	f.step()
+	completeConfigWorker(f, "pool-0", "group-kc-initial")
 	f.until(upgradev1alpha1.PhaseCompleted)
 
-	// Add a new NodePool at 4.20.0 missing group-kc while HCU is Completed.
+	// Add a new NodePool at 4.20.0 missing group-kc snapshot while HCU is Completed.
 	np1 := regressionNP("pool-1", "")
 	np1.SetGeneration(1)
 	ms1 := flowReadyWorker(np1, regressionImage("4.20.0"), "InPlace")
@@ -221,8 +318,8 @@ func TestNewNodePoolOnCompletedClusterReceivesManagedConfig(t *testing.T) {
 	f.until(upgradev1alpha1.PhaseUpgradingNodePools)
 	f.step()
 	refs := extractLocalRefs(f.object("NodePool", "pool-1"), "spec", "config")
-	if len(refs) != 1 || refs[0].Name != "group-kc" {
-		t.Fatalf("new NodePool did not receive managed config: %v", refs)
+	if len(refs) != 1 || refs[0].Name != wantSnap {
+		t.Fatalf("new NodePool did not receive managed snapshot config %q: %v", wantSnap, refs)
 	}
 	completeConfigWorker(f, "pool-1", "group-kc-applied")
 	f.until(upgradev1alpha1.PhaseCompleted)
@@ -230,19 +327,21 @@ func TestNewNodePoolOnCompletedClusterReceivesManagedConfig(t *testing.T) {
 
 func TestRevertNodePoolConfigMidFlightDoesNotDeadlock(t *testing.T) {
 	f := newUpgradeFlow(t, false, "InPlace", 1, 1)
-	cmV1 := testImmutableConfigMap("kc-v1", "clusters", "config", validKubeletPayload("kc-v1", "200Mi"))
-	cmV2 := testImmutableConfigMap("kc-v2", "clusters", "config", validKubeletPayload("kc-v2", "300Mi"))
+	cmV1 := testMutableConfigMap("kc-v1", "clusters", "config", validKubeletPayload("kc-v1", "200Mi"))
+	cmV2 := testMutableConfigMap("kc-v2", "clusters", "config", validKubeletPayload("kc-v2", "300Mi"))
 	createCM(f, cmV1)
 	createCM(f, cmV2)
-
-	np := f.object("NodePool", "pool-0")
-	_ = unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"name": "kc-v1"}}, "spec", "config")
-	f.publish(np)
+	snapV1 := snapshotName("example", cmV1, false)
+	snapV2 := snapshotName("example", cmV2, false)
 
 	hcu := f.hcu()
 	hcu.Spec.TargetReleaseImage = regressionImage("4.20.0")
 	hcu.Spec.NodePoolGroups = []upgradev1alpha1.NodePoolGroupSpec{{Name: "default", Config: &[]corev1.LocalObjectReference{{Name: "kc-v1"}}}}
 	f.publish(hcu)
+	f.until(upgradev1alpha1.PhaseUpgradingNodePools)
+	f.step()
+	completeConfigWorker(f, "pool-0", "4.20.0")
+	baseline := f.object("NodePool", "pool-0").GetAnnotations()
 	f.until(upgradev1alpha1.PhaseCompleted)
 
 	// Start rollout to kc-v2 (pool stays at rollout-4.20.0 while blocked/in-flight)
@@ -251,33 +350,35 @@ func TestRevertNodePoolConfigMidFlightDoesNotDeadlock(t *testing.T) {
 	f.publish(hcu)
 	f.step()
 	f.until(upgradev1alpha1.PhaseUpgradingNodePools)
-	f.step() // actuates kc-v2 on pool-0
+	f.step() // actuates snapV2 on pool-0
+	if refs := extractLocalRefs(f.object("NodePool", "pool-0"), "spec", "config"); len(refs) != 1 || refs[0].Name != snapV2 {
+		t.Fatalf("expected snapV2 %q on pool-0, got %v", snapV2, refs)
+	}
 
 	// Operator reverts spec back to kc-v1 while pool-0 is still on rollout-4.20.0
 	hcu = f.hcu()
 	hcu.Spec.NodePoolGroups[0].Config = &[]corev1.LocalObjectReference{{Name: "kc-v1"}}
 	f.publish(hcu)
-	f.step() // actuates revert to kc-v1 on pool-0
+	f.step() // actuates revert to snapV1 on pool-0
+	if refs := extractLocalRefs(f.object("NodePool", "pool-0"), "spec", "config"); len(refs) != 1 || refs[0].Name != snapV1 {
+		t.Fatalf("expected reverted snapV1 %q on pool-0, got %v", snapV1, refs)
+	}
 
 	// HyperShift reconciles new generation at the original config/rollout hash (rollout-4.20.0)
 	completeConfigWorker(f, "pool-0", "4.20.0")
-	np = f.object("NodePool", "pool-0")
-	annos := np.GetAnnotations()
-	annos[workerCurrentConfig] = "config-4.20.0"
-	annos[workerCurrentRolloutConfig] = "rollout-4.20.0"
-	np.SetAnnotations(annos)
-	f.publish(np)
-	ms := &unstructured.Unstructured{}
-	ms.SetGroupVersionKind(gvkMachineSet)
-	f.get(ms, "clusters-example", "pool-0")
-	_ = unstructured.SetNestedField(ms.Object, "user-data-pool-0-config-4.20.0", "spec", "template", "spec", "bootstrap", "dataSecretName")
-	msAnnos := ms.GetAnnotations()
-	msAnnos[workerCurrentConfig] = "config-4.20.0"
-	msAnnos[workerTargetConfig] = "config-4.20.0"
-	ms.SetAnnotations(msAnnos)
-	f.publish(ms)
+	reverted := f.object("NodePool", "pool-0").GetAnnotations()
+	if reverted[workerCurrentConfig] != baseline[workerCurrentConfig] || reverted[workerCurrentRolloutConfig] != baseline[workerCurrentRolloutConfig] {
+		t.Fatalf("revert changed original worker hashes: baseline=%v reverted=%v", baseline, reverted)
+	}
 
 	f.until(upgradev1alpha1.PhaseCompleted)
+	// Reverted snapV2 is automatically garbage-collected on completion!
+	if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: "clusters", Name: snapV2}, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("superseded reverted snapshot %s was not garbage collected: %v", snapV2, err)
+	}
+	if inv := f.hcu().Status.ManagedConfigMaps; len(inv) != 1 || inv[0] != snapV1 {
+		t.Fatalf("managedConfigMaps = %v, want [%s]", inv, snapV1)
+	}
 }
 
 type failPostActuationStatusClient struct {
@@ -339,8 +440,8 @@ func TestInterruptedPostActuationStatusWriteRecognizesOwnRollout(t *testing.T) {
 	}
 }
 
-func TestConfigProtectionBlocksMissingOrUnprotectedTerminatingSpecConfigMap(t *testing.T) {
-	for _, mode := range []string{"missing", "terminating-foreign-finalizer"} {
+func TestConfigSnapshotBlocksMissingOrTerminatingSpecConfigMap(t *testing.T) {
+	for _, mode := range []string{"missing", "terminating"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newUpgradeFlow(t, false, "InPlace", 1, 1)
 			hcu := f.hcu()
@@ -349,16 +450,171 @@ func TestConfigProtectionBlocksMissingOrUnprotectedTerminatingSpecConfigMap(t *t
 				Name:   "default",
 				Config: &[]corev1.LocalObjectReference{{Name: "spec-cm"}},
 			}}
-			if mode == "terminating-foreign-finalizer" {
-				cm := testImmutableConfigMap("spec-cm", "clusters", "config", validKubeletPayload("spec-cm", "250Mi"))
+			if mode == "terminating" {
+				cm := testMutableConfigMap("spec-cm", "clusters", "config", validKubeletPayload("spec-cm", "250Mi"))
 				now := metav1.NewTime(f.clock.Now())
 				cm.DeletionTimestamp = &now
-				cm.Finalizers = []string{configInUseFinalizer("clusters", "other-cluster")}
+				cm.Finalizers = []string{"example.com/hold"}
 				createCM(f, cm)
 			}
-			if err := f.r.reconcileConfigProtection(context.Background(), hcu, false); err == nil {
-				t.Fatalf("expected reconcileConfigProtection error for %s spec ConfigMap, got nil", mode)
+			if _, err := f.r.reconcileConfigSnapshots(context.Background(), hcu, false); err == nil {
+				t.Fatalf("expected reconcileConfigSnapshots error for %s spec ConfigMap, got nil", mode)
 			}
+		})
+	}
+}
+
+type midReconcileSourceMutatorClient struct {
+	client.Client
+	mutated               bool
+	mutatedBeforeNPUpdate bool
+	mutate                func()
+	sourceName            string
+	mutateOnMachineSet    bool
+}
+
+func (m *midReconcileSourceMutatorClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := m.Client.Get(ctx, key, obj, opts...); err != nil {
+		return err
+	}
+	if _, ok := obj.(*corev1.ConfigMap); ok && key.Name == m.sourceName && !m.mutated {
+		m.mutated = true
+		m.mutate()
+	}
+	if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == gvkMachineSet && m.mutateOnMachineSet && !m.mutated {
+		m.mutated = true
+		m.mutate()
+	}
+	return nil
+}
+
+func (m *midReconcileSourceMutatorClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	if u, ok := obj.(*unstructured.Unstructured); ok && u.GetKind() == "NodePool" && m.mutated {
+		m.mutatedBeforeNPUpdate = true
+	}
+	return m.Client.Update(ctx, obj, opts...)
+}
+
+func (m *midReconcileSourceMutatorClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if uList, ok := list.(*unstructured.UnstructuredList); ok && uList.GroupVersionKind() == gvkMachine && m.sourceName == "" && !m.mutated {
+		m.mutated = true
+		m.mutate()
+	}
+	return m.Client.List(ctx, list, opts...)
+}
+
+func TestMidReconcileSourceConfigMapMutationPreventsCompletionCertification(t *testing.T) {
+	f := newUpgradeFlow(t, false, "InPlace", 1, 1)
+	cm := testMutableConfigMap("corp-kc", "clusters", "config", validKubeletPayload("corp-kc", "200Mi"))
+	createCM(f, cm)
+	snapV1 := snapshotName("example", cm, false)
+
+	hcu := f.hcu()
+	hcu.Spec.TargetReleaseImage = regressionImage("4.20.0")
+	hcu.Spec.NodePoolGroups = []upgradev1alpha1.NodePoolGroupSpec{{
+		Name:   "default",
+		Config: &[]corev1.LocalObjectReference{{Name: "corp-kc"}},
+	}}
+	f.publish(hcu)
+	f.until(upgradev1alpha1.PhaseUpgradingNodePools)
+	f.step() // actuates pool-0 to snapV1
+	completeConfigWorker(f, "pool-0", "v1-hash")
+
+	// Mutate corp-kc to v2 mid-reconcile AFTER pool-0 assessment succeeds, right before completeConfigurationPlan!
+	var snapV2, hashV2 string
+	wrapper := &midReconcileSourceMutatorClient{
+		Client: f.c,
+		mutate: func() {
+			cm.Data["config"] = validKubeletPayload("corp-kc", "450Mi")
+			f.publish(cm)
+			snapV2 = snapshotName("example", cm, false)
+			hashV2 = upgradev1alpha1.ComputePlanHash(f.hcu().Spec, map[string]string{"corp-kc": upgradev1alpha1.ConfigMapContentDigest(cm)})
+		},
+	}
+	f.r.Client = wrapper
+	f.r.APIReader = wrapper
+
+	res := f.step()
+	if !wrapper.mutated {
+		t.Fatal("expected mid-reconcile source ConfigMap mutation hook to fire")
+	}
+	got := f.hcu()
+	if got.Status.Phase != upgradev1alpha1.PhaseUpgradingNodePools {
+		t.Fatalf("mid-reconcile TOCTOU certified Phase=%s instead of staying in UpgradingNodePools", got.Status.Phase)
+	}
+	if got.Status.CompletedPlanHash != "" {
+		t.Fatalf("mid-reconcile TOCTOU certified CompletedPlanHash=%q", got.Status.CompletedPlanHash)
+	}
+	if res.RequeueAfter != 5*time.Second {
+		t.Fatalf("RequeueAfter = %s, want 5s", res.RequeueAfter)
+	}
+	assertSnapshotExists(t, f.c, "clusters", snapV1, "clusters/example", "corp-kc", true)
+
+	// Next reconcile observes v2 from the start, rolls out snapV2, and certifies hashV2!
+	f.r.Client = f.c
+	f.r.APIReader = f.c
+	f.step()
+	if refs := extractLocalRefs(f.object("NodePool", "pool-0"), "spec", "config"); len(refs) != 1 || refs[0].Name != snapV2 {
+		t.Fatalf("pool-0 spec.config = %v, want [%s]", refs, snapV2)
+	}
+	completeConfigWorker(f, "pool-0", "v2-hash")
+	f.until(upgradev1alpha1.PhaseCompleted)
+	if f.hcu().Status.CompletedPlanHash != hashV2 {
+		t.Fatalf("CompletedPlanHash = %q, want %q", f.hcu().Status.CompletedPlanHash, hashV2)
+	}
+	assertSnapshotExists(t, f.c, "clusters", snapV1, "clusters/example", "corp-kc", false)
+	assertSnapshotExists(t, f.c, "clusters", snapV2, "clusters/example", "corp-kc", true)
+}
+
+func TestMidReconcileSourceEditActuatesOnlyMaterializedSnapshots(t *testing.T) {
+	for _, trigger := range []string{"source-read", "worker-assessment"} {
+		t.Run(trigger, func(t *testing.T) {
+			f := newUpgradeFlow(t, false, "InPlace", 2, 2)
+			cm := testMutableConfigMap("shared", "clusters", "config", validKubeletPayload("shared", "200Mi"))
+			cm.Data["tuning"] = "apiVersion: tuned.openshift.io/v1\nkind: Tuned\nmetadata:\n  name: workers\n"
+			createCM(f, cm)
+			wantConfig, wantTuning := snapshotName("example", cm, false), snapshotName("example", cm, true)
+			hcu := f.hcu()
+			hcu.Spec.TargetReleaseImage = regressionImage("4.20.0")
+			refs := []corev1.LocalObjectReference{{Name: cm.Name}}
+			hcu.Spec.NodePoolGroups = []upgradev1alpha1.NodePoolGroupSpec{{Name: "default", Config: &refs, TuningConfig: &refs}}
+			f.publish(hcu)
+			f.until(upgradev1alpha1.PhaseUpgradingNodePools)
+
+			wrapper := &midReconcileSourceMutatorClient{Client: f.c, mutate: func() {
+				cm.Data["config"] = validKubeletPayload("shared", "400Mi")
+				cm.Data["tuning"] = "apiVersion: tuned.openshift.io/v1\nkind: Tuned\nmetadata:\n  name: workers-new\n"
+				f.publish(cm)
+			}}
+			if trigger == "source-read" {
+				wrapper.sourceName = cm.Name
+			} else {
+				wrapper.mutateOnMachineSet = true
+			}
+			f.r.Client, f.r.APIReader = wrapper, wrapper
+			hcu = f.hcu()
+			if _, _, err := f.r.reconcileNodePools(context.Background(), hcu, f.object("HostedCluster", "example")); err != nil {
+				t.Fatal(err)
+			}
+			if !wrapper.mutated || !wrapper.mutatedBeforeNPUpdate {
+				t.Fatalf("source edit hook must fire before NodePool actuation (mutated=%v, mutatedBeforeNPUpdate=%v)", wrapper.mutated, wrapper.mutatedBeforeNPUpdate)
+			}
+			inventory := f.hcu().Status.ManagedConfigMaps
+			for _, name := range []string{"pool-0", "pool-1"} {
+				np := f.object("NodePool", name)
+				for field, want := range map[string]string{"config": wantConfig, "tuningConfig": wantTuning} {
+					got := extractLocalRefs(np, "spec", field)
+					if len(got) != 1 || got[0].Name != want {
+						t.Fatalf("%s %s refs=%v, want materialized %s", name, field, got, want)
+					}
+					if !slices.Contains(inventory, want) {
+						t.Fatalf("actuated %s absent from durable inventory %v", want, inventory)
+					}
+					assertSnapshotExists(t, f.c, "clusters", want, "clusters/example", cm.Name, true)
+				}
+			}
+			assertSnapshotExists(t, f.c, "clusters", snapshotName("example", cm, false), "clusters/example", cm.Name, false)
+			assertSnapshotExists(t, f.c, "clusters", snapshotName("example", cm, true), "clusters/example", cm.Name, false)
 		})
 	}
 }

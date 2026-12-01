@@ -9,9 +9,11 @@ rules:
   resources:
   - configmaps
   verbs:
+  - create
+  - delete
   - get
-  - patch
-  - update
+  - list
+  - watch
 - apiGroups:
   - ""
   resources:

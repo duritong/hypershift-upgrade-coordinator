@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func configAssessmentReconciler(t *testing.T, objects ...client.Object) *HostedClusterUpgradeReconciler {
@@ -66,18 +68,20 @@ func TestWorkerFailureDiagnosticsPrecedeReadiness(t *testing.T) {
 
 func TestWorkerPlanPendingReferencesHaveNoUpdatedNodes(t *testing.T) {
 	for _, tuning := range []bool{false, true} {
-		for _, clear := range []bool{false, true} {
-			t.Run(fmt.Sprintf("tuning-%t/clear-%t", tuning, clear), func(t *testing.T) {
+		for _, mode := range []string{"missing-source", "existing-source", "clear"} {
+			t.Run(fmt.Sprintf("tuning-%t/%s", tuning, mode), func(t *testing.T) {
 				hcu := regressionHCU(upgradev1alpha1.PhaseUpgradingNodePools)
 				np := regressionNP("workers", "default")
 				md := readyWorkerFixture(np, hcu.Spec.TargetReleaseImage)
 				field := "config"
+				payload := validKubeletPayload("new", "250Mi")
 				if tuning {
 					field = "tuningConfig"
+					payload = "apiVersion: tuned.openshift.io/v1\nkind: Tuned\nmetadata:\n  name: workers\n"
 				}
-				_ = unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"name": "old"}}, "spec", field)
+				_ = unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"name": "example-old-huc-0000000000"}}, "spec", field)
 				desired := []corev1.LocalObjectReference{{Name: "new"}}
-				if clear {
+				if mode == "clear" {
 					desired = []corev1.LocalObjectReference{}
 				}
 				group := upgradev1alpha1.NodePoolGroupSpec{Name: "default"}
@@ -87,8 +91,17 @@ func TestWorkerPlanPendingReferencesHaveNoUpdatedNodes(t *testing.T) {
 					group.Config = &desired
 				}
 				hcu.Spec.NodePoolGroups = []upgradev1alpha1.NodePoolGroupSpec{group}
-				r := configAssessmentReconciler(t, np, md)
-				a, err := r.assessWorkerForPlan(context.Background(), hcu, np)
+				objects := []client.Object{np, md}
+				if mode == "existing-source" {
+					key := "config"
+					if tuning {
+						key = "tuning"
+					}
+					objects = append(objects, testMutableConfigMap("new", hcu.Namespace, key, payload))
+				}
+				r := configAssessmentReconciler(t, objects...)
+				digests, digestErr := r.specPlanDigests(context.Background(), hcu)
+				a, err := r.assessWorkerForPlan(context.Background(), hcu, np, digests, digestErr)
 				if err != nil || a.complete || a.updated != 0 || a.total != 1 {
 					t.Fatalf("pending config assessment=%+v err=%v", a, err)
 				}
@@ -141,7 +154,8 @@ func TestWorkerPlanRequiresNewRolloutHashAndBaseProof(t *testing.T) {
 					wantComplete = false
 				}
 				r := configAssessmentReconciler(t, np, backing)
-				a, err := r.assessWorkerForPlan(context.Background(), hcu, np)
+				digests, digestErr := r.specPlanDigests(context.Background(), hcu)
+				a, err := r.assessWorkerForPlan(context.Background(), hcu, np, digests, digestErr)
 				if err != nil || a.complete != wantComplete || (a.complete && a.updated != a.total) {
 					t.Fatalf("assessment=%+v err=%v, complete want %t", a, err, wantComplete)
 				}
@@ -208,7 +222,8 @@ func TestInPlaceConfigProgressUsesActualTarget(t *testing.T) {
 			_ = unstructured.SetNestedField(ms.Object, "user-data-workers-new-hash", "spec", "template", "spec", "bootstrap", "dataSecretName")
 			hcu.Status.NodePoolStatuses = []upgradev1alpha1.NodePoolUpgradeStatus{{Name: np.GetName(), ConfigRollout: true, BaselineRolloutConfig: "old-rollout"}}
 			r := configAssessmentReconciler(t, np, ms)
-			a, err := r.assessWorkerForPlan(context.Background(), hcu, np)
+			digests, digestErr := r.specPlanDigests(context.Background(), hcu)
+			a, err := r.assessWorkerForPlan(context.Background(), hcu, np, digests, digestErr)
 			if err != nil || a.complete || a.updated != tc.want || a.total != 3 {
 				t.Fatalf("assessment=%+v err=%v, updated want %d", a, err, tc.want)
 			}
@@ -250,7 +265,8 @@ func TestReplaceConfigProgressExcludesOldRevision(t *testing.T) {
 			}
 			hcu.Status.NodePoolStatuses = []upgradev1alpha1.NodePoolUpgradeStatus{{Name: np.GetName(), ConfigRollout: true, BaselineRolloutConfig: "old-rollout"}}
 			r := configAssessmentReconciler(t, objects...)
-			a, err := r.assessWorkerForPlan(context.Background(), hcu, np)
+			digests, digestErr := r.specPlanDigests(context.Background(), hcu)
+			a, err := r.assessWorkerForPlan(context.Background(), hcu, np, digests, digestErr)
 			if err != nil || a.complete || a.updated != want || a.total != 3 {
 				t.Fatalf("assessment=%+v err=%v, updated want %d", a, err, want)
 			}
@@ -308,6 +324,8 @@ func TestWorkerPlanSysctlOnlyTuningConfigRollout(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hcu := regressionHCU(upgradev1alpha1.PhaseUpgradingNodePools)
+			tunedCM := testMutableConfigMap("sysctl-tuned", "clusters", "tuning", "apiVersion: tuned.openshift.io/v1\nkind: Tuned\nmetadata:\n  name: workers\n")
+			tunedSnap := snapshotName(hcu.Name, tunedCM, true)
 			tuned := []corev1.LocalObjectReference{{Name: "sysctl-tuned"}}
 			hcu.Spec.NodePoolGroups = []upgradev1alpha1.NodePoolGroupSpec{{Name: "default", TuningConfig: &tuned}}
 			hcu.Status.NodePoolStatuses = []upgradev1alpha1.NodePoolUpgradeStatus{{
@@ -319,7 +337,7 @@ func TestWorkerPlanSysctlOnlyTuningConfigRollout(t *testing.T) {
 			np.SetGeneration(2)
 			md := readyWorkerFixture(np, hcu.Spec.TargetReleaseImage)
 			setConfigTestPopulation(np, md, 3)
-			_ = unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"name": "sysctl-tuned"}}, "spec", "tuningConfig")
+			_ = unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"name": tunedSnap}}, "spec", "tuningConfig")
 			setTestAnnotation(np, workerCurrentRolloutConfig, "unchanged-rollout")
 			setTestAnnotation(md, workerTargetRolloutConfig, "unchanged-rollout-with-version")
 			conditions, _, _ := unstructured.NestedSlice(np.Object, "status", "conditions")
@@ -366,8 +384,9 @@ func TestWorkerPlanSysctlOnlyTuningConfigRollout(t *testing.T) {
 				})
 			}
 			_ = unstructured.SetNestedSlice(np.Object, conditions, "status", "conditions")
-			r := configAssessmentReconciler(t, np, md)
-			a, err := r.assessWorkerForPlan(context.Background(), hcu, np)
+			r := configAssessmentReconciler(t, np, md, tunedCM)
+			digests, digestErr := r.specPlanDigests(context.Background(), hcu)
+			a, err := r.assessWorkerForPlan(context.Background(), hcu, np, digests, digestErr)
 			if err != nil || a.complete != tc.wantComplete || a.updated != tc.wantUpdated || a.total != 3 {
 				t.Fatalf("assessment=%+v err=%v, want complete=%t updated=%d total=3", a, err, tc.wantComplete, tc.wantUpdated)
 			}
@@ -382,6 +401,8 @@ func TestWorkerPlanPerPoolConfigRolloutWithoutBaselineTracksInProgress(t *testin
 	for _, state := range []string{"pre-reconcile", "in-progress", "converged"} {
 		t.Run(state, func(t *testing.T) {
 			hcu := regressionHCU(upgradev1alpha1.PhaseUpgradingNodePools)
+			cfgCM := testMutableConfigMap("kubelet-cfg", "clusters", "config", validKubeletPayload("kubelet-cfg", "200Mi"))
+			cfgSnap := snapshotName(hcu.Name, cfgCM, false)
 			cfg := []corev1.LocalObjectReference{{Name: "kubelet-cfg"}}
 			hcu.Spec.NodePoolGroups = []upgradev1alpha1.NodePoolGroupSpec{{Name: "default", Config: &cfg}}
 			hcu.Status.NodePoolStatuses = []upgradev1alpha1.NodePoolUpgradeStatus{{
@@ -394,7 +415,7 @@ func TestWorkerPlanPerPoolConfigRolloutWithoutBaselineTracksInProgress(t *testin
 			ms := readyWorkerFixture(np, hcu.Spec.TargetReleaseImage)
 			ms.SetGroupVersionKind(gvkMachineSet)
 			_ = unstructured.SetNestedField(np.Object, "InPlace", "spec", "management", "upgradeType")
-			_ = unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"name": "kubelet-cfg"}}, "spec", "config")
+			_ = unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"name": cfgSnap}}, "spec", "config")
 			setConfigTestPopulation(np, ms, 3)
 			setTestAnnotation(np, workerCurrentRolloutConfig, "old-rollout")
 			setTestAnnotation(ms, workerCurrentConfig, "config-hash")
@@ -417,8 +438,9 @@ func TestWorkerPlanPerPoolConfigRolloutWithoutBaselineTracksInProgress(t *testin
 				wantComplete = true
 				wantUpdated = 3
 			}
-			r := configAssessmentReconciler(t, np, ms)
-			a, err := r.assessWorkerForPlan(context.Background(), hcu, np)
+			r := configAssessmentReconciler(t, np, ms, cfgCM)
+			digests, digestErr := r.specPlanDigests(context.Background(), hcu)
+			a, err := r.assessWorkerForPlan(context.Background(), hcu, np, digests, digestErr)
 			if err != nil || a.complete != wantComplete || a.updated != wantUpdated || a.total != 3 {
 				t.Fatalf("assessment=%+v err=%v, want complete=%t updated=%d total=3", a, err, wantComplete, wantUpdated)
 			}
@@ -437,9 +459,11 @@ func TestPerformanceProfileTuningRequiresAvailableAndReportsLiveProgress(t *test
 				Name:          "workers",
 				ConfigRollout: true,
 			}}
+			cm := testMutableConfigMap("perf-cm", "clusters", "tuning", perfPayload)
+			perfSnap := snapshotName(hcu.Name, cm, true)
 			immutable := true
-			cm := &corev1.ConfigMap{
-				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters", Name: "perf-cm"},
+			snapCM := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters", Name: perfSnap},
 				Immutable:  &immutable,
 				Data:       map[string]string{"tuning": perfPayload},
 			}
@@ -448,7 +472,7 @@ func TestPerformanceProfileTuningRequiresAvailableAndReportsLiveProgress(t *test
 			ms := readyWorkerFixture(np, hcu.Spec.TargetReleaseImage)
 			ms.SetGroupVersionKind(gvkMachineSet)
 			_ = unstructured.SetNestedField(np.Object, "InPlace", "spec", "management", "upgradeType")
-			_ = unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"name": "perf-cm"}}, "spec", "tuningConfig")
+			_ = unstructured.SetNestedSlice(np.Object, []interface{}{map[string]interface{}{"name": perfSnap}}, "spec", "tuningConfig")
 			setConfigTestPopulation(np, ms, 3)
 			setTestAnnotation(np, workerCurrentRolloutConfig, "rollout-v1")
 			setTestAnnotation(ms, workerCurrentConfig, "config-hash")
@@ -493,8 +517,9 @@ func TestPerformanceProfileTuningRequiresAvailableAndReportsLiveProgress(t *test
 				wantUpdated = 3
 			}
 			_ = unstructured.SetNestedSlice(np.Object, conditions, "status", "conditions")
-			r := configAssessmentReconciler(t, np, ms, cm)
-			a, err := r.assessWorkerForPlan(context.Background(), hcu, np)
+			r := configAssessmentReconciler(t, np, ms, cm, snapCM)
+			digests, digestErr := r.specPlanDigests(context.Background(), hcu)
+			a, err := r.assessWorkerForPlan(context.Background(), hcu, np, digests, digestErr)
 			if err != nil || a.complete != wantComplete || a.total != 3 {
 				t.Fatalf("assessment=%+v err=%v, want complete=%t total=3", a, err, wantComplete)
 			}
@@ -541,5 +566,125 @@ func TestInPlaceFinalNodeCompletionWindowPreservesUpdatedCount(t *testing.T) {
 	a, err := r.assessWorker(context.Background(), np, "example", regressionImage("4.21.0"))
 	if err != nil || a.complete || a.updated != 3 {
 		t.Fatalf("assessment=%+v err=%v, want complete=false updated=3 (no regression to 2)", a, err)
+	}
+}
+
+func TestWorkerPlanSpecDigestsErrorClearsCompleteAndUpdated(t *testing.T) {
+	hcu := regressionHCU(upgradev1alpha1.PhaseUpgradingNodePools)
+	cfg := []corev1.LocalObjectReference{{Name: "corp-kc"}}
+	hcu.Spec.NodePoolGroups = []upgradev1alpha1.NodePoolGroupSpec{{Name: "default", Config: &cfg}}
+
+	np := regressionNP("workers", "default")
+	np.SetGeneration(1)
+	md := readyWorkerFixture(np, hcu.Spec.TargetReleaseImage)
+	setConfigTestPopulation(np, md, 3)
+
+	scheme := runtime.NewScheme()
+	if err := upgradev1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("injected configmap reader failure")
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(np, md).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.ConfigMap); ok {
+					return boom
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+	r := &HostedClusterUpgradeReconciler{Client: c, APIReader: c}
+
+	digests, digestErr := r.specPlanDigests(context.Background(), hcu)
+	a, err := r.assessWorkerForPlan(context.Background(), hcu, np, digests, digestErr)
+	if !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want %v", err, boom)
+	}
+	if a.complete || a.updated != 0 || a.total != 3 {
+		t.Fatalf("specPlanDigests error leaked optimistic assessment: %+v", a)
+	}
+}
+
+type countingPlanSourceReader struct {
+	client.Reader
+	source client.ObjectKey
+	reads  int
+	err    error
+}
+
+func (r *countingPlanSourceReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.ConfigMap); ok && key == r.source {
+		r.reads++
+		if r.err != nil {
+			return r.err
+		}
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+func TestWorkerPlanBatchesReadSourcesOnce(t *testing.T) {
+	for _, count := range []int{1, 4} {
+		for _, batch := range []string{"actuation", "metrics", "quiescence", "metrics-error", "quiescence-error"} {
+			t.Run(fmt.Sprintf("%s/pools-%d", batch, count), func(t *testing.T) {
+				f := newUpgradeFlow(t, false, "InPlace", count, int32(count))
+				cm := testMutableConfigMap("shared", "clusters", "config", validKubeletPayload("shared", "200Mi"))
+				cm.Data["tuning"] = "apiVersion: tuned.openshift.io/v1\nkind: Tuned\nmetadata:\n  name: workers\n"
+				createCM(f, cm)
+				hcu := f.hcu()
+				hcu.Spec.TargetReleaseImage = regressionImage("4.20.0")
+				refs := []corev1.LocalObjectReference{{Name: cm.Name}}
+				hcu.Spec.NodePoolGroups = []upgradev1alpha1.NodePoolGroupSpec{{Name: "default", Config: &refs, TuningConfig: &refs}}
+				f.publish(hcu)
+				f.until(upgradev1alpha1.PhaseUpgradingNodePools)
+				hcu = f.hcu()
+				reader := &countingPlanSourceReader{Reader: f.c, source: client.ObjectKeyFromObject(cm)}
+				f.r.APIReader = reader
+				if strings.HasSuffix(batch, "-error") {
+					reader.err = errors.New("injected source read failure")
+					for i := range hcu.Status.NodePoolStatuses {
+						hcu.Status.NodePoolStatuses[i].Phase = "Completed"
+						hcu.Status.NodePoolStatuses[i].Nodes.Updated = 1
+					}
+				}
+				switch batch {
+				case "actuation":
+					if _, _, err := f.r.reconcileNodePools(context.Background(), hcu, f.object("HostedCluster", "example")); err != nil {
+						t.Fatal(err)
+					}
+				case "metrics", "metrics-error":
+					hcu.Status.Phase = upgradev1alpha1.PhasePaused
+					f.r.exposePhaseMetrics(context.Background(), hcu, f.object("HostedCluster", "example"))
+					for i := range count {
+						if got := gaugeValue(t, metricNodePoolRolloutRatio.WithLabelValues("clusters", "example", fmt.Sprintf("pool-%d", i))); got != 0 {
+							t.Fatalf("unproven worker metric = %v, want 0", got)
+						}
+					}
+					if got := gaugeValue(t, metricAggregatedNodeRolloutRatio.WithLabelValues("clusters", "example")); got != 0 {
+						t.Fatalf("unproven aggregate metric = %v, want 0", got)
+					}
+				case "quiescence", "quiescence-error":
+					if _, _, _, err := f.r.reconcileWorkerQuiescenceGate(context.Background(), hcu); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if reader.reads != 1 {
+					t.Fatalf("%s read shared source %d times for %d pools, want 1", batch, reader.reads, count)
+				}
+				if strings.HasSuffix(batch, "-error") {
+					if hcu.Status.AggregatedNodeStatus.Updated != 0 {
+						t.Fatalf("source read failure reported updated nodes: %+v", hcu.Status.AggregatedNodeStatus)
+					}
+					for _, status := range hcu.Status.NodePoolStatuses {
+						if status.Phase == "Completed" || status.Nodes.Updated != 0 {
+							t.Fatalf("source read failure reported completed pool: %+v", status)
+						}
+					}
+				}
+			})
+		}
 	}
 }

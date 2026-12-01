@@ -35,9 +35,9 @@ status:
     ready: 6
     total: 7
     updated: 5
-  protectedConfigMaps:
-  - compute-highmem-v2
-  - corp-kubelet-v2
+  managedConfigMaps:
+  - example-cluster-01-compute-highmem-v2-huc-a1b2c3d4e5
+  - example-cluster-01-corp-kubelet-v2-huc-f6e5d4c3b2
   conditions:
   - lastTransitionTime: '2026-01-15T08:05:00Z'
     message: Observer credential maintenance outcome

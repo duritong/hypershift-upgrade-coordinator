@@ -206,7 +206,8 @@ spec:
                       description: |-
                         Config optionally manages NodePool.spec.config for pools in this group
                         unless overridden for a specific pool in spec.nodePoolConfigs.
-                        Referenced ConfigMaps must exist in the HostedCluster namespace and set immutable: true.
+                        Referenced source ConfigMaps must exist in the HostedCluster namespace; HUC snapshots their
+                        payloads into immutable ConfigMaps and garbage-collects superseded snapshots after rollout.
                       items:
                         description: |-
                           LocalObjectReference contains enough information to let you locate the
@@ -245,7 +246,8 @@ spec:
                       description: |-
                         TuningConfig optionally manages NodePool.spec.tuningConfig for pools in this group
                         unless overridden for a specific pool in spec.nodePoolConfigs.
-                        Referenced ConfigMaps must exist in the HostedCluster namespace and set immutable: true.
+                        Referenced source ConfigMaps must exist in the HostedCluster namespace; HUC snapshots their
+                        payloads into immutable ConfigMaps and garbage-collects superseded snapshots after rollout.
                       items:
                         description: |-
                           LocalObjectReference contains enough information to let you locate the
@@ -663,6 +665,15 @@ spec:
                   InitialVersion is the observed source version for this upgrade run.
                   It stays stable through control-plane hops and worker rollouts.
                 type: string
+              managedConfigMaps:
+                description: |-
+                  ManagedConfigMaps lists immutable snapshot ConfigMap names in the HostedCluster namespace
+                  created by this coordinator, persisted write-ahead before creation and deleted once superseded.
+                items:
+                  type: string
+                maxItems: 4096
+                type: array
+                x-kubernetes-list-type: set
               message:
                 description: |-
                   Message describes the current step, pending schedules, or active blocker details.
@@ -843,15 +854,6 @@ spec:
                 description: PhaseBeforePause is the state to resume without restarting
                   active rollouts.
                 type: string
-              protectedConfigMaps:
-                description: |-
-                  ProtectedConfigMaps lists ConfigMap names in the HostedCluster namespace on which
-                  this coordinator may currently hold an in-use finalizer.
-                items:
-                  type: string
-                maxItems: 4096
-                type: array
-                x-kubernetes-list-type: set
               startTime:
                 description: StartTime is the time when the upgrade actually commenced.
                 format: date-time

@@ -507,3 +507,69 @@ func TestComputePlanDigestsAndNilReaderGuards(t *testing.T) {
 		t.Fatalf("expected non-NotFound API error from ComputePlanDigests, got: %v", err)
 	}
 }
+
+func TestMutableSourceConfigMapsAndSnapshotConfigMapNaming(t *testing.T) {
+	mutableCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "workers-kubelet", Namespace: "clusters", UID: "uid-1"},
+		Data: map[string]string{
+			"config": "apiVersion: machineconfiguration.openshift.io/v1\nkind: KubeletConfig\nmetadata:\n  name: kc\n",
+		},
+	}
+	if err := ValidateConfigMapPayload(mutableCM, false); err != nil {
+		t.Fatalf("mutable source ConfigMap should be accepted: %v", err)
+	}
+	snapshotCM := mutableCM.DeepCopy()
+	snapshotCM.Labels = map[string]string{ManagedConfigSnapshotLabel: "true"}
+	if err := ValidateConfigMapPayload(snapshotCM, false); err == nil || !strings.Contains(err.Error(), ManagedConfigSnapshotLabel) {
+		t.Fatalf("ValidateConfigMapPayload must reject HUC-managed snapshot ConfigMap, got: %v", err)
+	}
+
+	recreatedSameContent := mutableCM.DeepCopy()
+	recreatedSameContent.UID = "uid-2"
+	if ConfigMapContentDigest(mutableCM) != ConfigMapContentDigest(recreatedSameContent) {
+		t.Fatal("ConfigMapContentDigest must depend only on payload content, not UID")
+	}
+
+	digest := ConfigMapContentDigest(mutableCM)
+	nameA := SnapshotConfigMapName("cluster-a", "workers-kubelet", false, digest)
+	nameB := SnapshotConfigMapName("cluster-b", "workers-kubelet", false, digest)
+	if nameA == nameB {
+		t.Fatalf("SnapshotConfigMapName failed to isolate clusters sharing source name: %s", nameA)
+	}
+	if len(nameA) > 63 {
+		t.Fatalf("SnapshotConfigMapName length %d > 63: %s", len(nameA), nameA)
+	}
+	// Avoid duplicating cluster prefix when source ConfigMap already starts with "<cluster>-"
+	prefixed := SnapshotConfigMapName("cluster-a", "cluster-a-np-kubeletconfig", false, digest)
+	if strings.HasPrefix(prefixed, "cluster-a-cluster-a-") {
+		t.Fatalf("SnapshotConfigMapName duplicated cluster prefix: %s", prefixed)
+	}
+	// Long names with dots/hyphens stay <= 63 chars and never leave "-.-huc-" or "--huc-"
+	longSrc := strings.Repeat("long-segment.", 6) + "kubelet"
+	longSnap := SnapshotConfigMapName("very-long-cluster-name-01", longSrc, false, digest)
+	if len(longSnap) > 63 || strings.Contains(longSnap, ".-huc-") || strings.Contains(longSnap, "--huc-") {
+		t.Fatalf("invalid truncated SnapshotConfigMapName (%d chars): %s", len(longSnap), longSnap)
+	}
+	// Role isolation between config and tuning snapshots
+	if SnapshotConfigMapName("cluster-a", "shared", false, digest) == SnapshotConfigMapName("cluster-a", "shared", true, digest) {
+		t.Fatal("SnapshotConfigMapName must isolate config vs tuning roles")
+	}
+
+	// ResolveNodePoolSnapshotConfig handles resolved, explicit clear, unmanaged, and missing digests
+	empty := []corev1.LocalObjectReference{}
+	spec := HostedClusterUpgradeSpec{
+		NodePoolGroups: []NodePoolGroupSpec{{
+			Name:         "az1",
+			Config:       &[]corev1.LocalObjectReference{{Name: "workers-kubelet"}},
+			TuningConfig: &empty,
+		}},
+	}
+	cfg, tuning, ok := ResolveNodePoolSnapshotConfig("cluster-a", spec, "az1", "pool-0", map[string]string{"workers-kubelet": digest})
+	if !ok || cfg == nil || len(*cfg) != 1 || (*cfg)[0].Name != nameA || tuning == nil || len(*tuning) != 0 {
+		t.Fatalf("unexpected resolved snapshot config: ok=%v cfg=%v tuning=%v", ok, cfg, tuning)
+	}
+	missingCfg, _, okMissing := ResolveNodePoolSnapshotConfig("cluster-a", spec, "az1", "pool-0", map[string]string{})
+	if okMissing || missingCfg == nil || (*missingCfg)[0].Name != "" {
+		t.Fatalf("missing source digest must mark complete=false with empty sentinel: ok=%v cfg=%v", okMissing, missingCfg)
+	}
+}

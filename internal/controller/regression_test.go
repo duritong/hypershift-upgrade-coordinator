@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -39,6 +41,41 @@ func (c *regressionClient) Get(_ context.Context, key client.ObjectKey, out clie
 	return apierrors.NewNotFound(schema.GroupResource{Resource: "test"}, key.Name)
 }
 
+func matchesHCUFieldSelector(sel fields.Selector, u *upgradev1alpha1.HostedClusterUpgrade) bool {
+	if sel == nil {
+		return true
+	}
+	reqs := sel.Requirements()
+	if len(reqs) == 0 {
+		return sel.Matches(fields.Set{})
+	}
+	indexed := map[string][]string{
+		"metadata.name":            {u.Name},
+		"metadata.namespace":       {u.Namespace},
+		controlPlaneNamespaceField: {WorkerControlPlaneNamespace(u.Namespace, u.Name)},
+		sourceConfigMapField:       sourceConfigMapIndex(u),
+	}
+	for _, req := range reqs {
+		vals, ok := indexed[req.Field]
+		if !ok {
+			return false
+		}
+		switch req.Operator {
+		case selection.Equals, selection.DoubleEquals, selection.In:
+			if !slices.Contains(vals, req.Value) {
+				return false
+			}
+		case selection.NotEquals, selection.NotIn:
+			if slices.Contains(vals, req.Value) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (c *regressionClient) List(_ context.Context, out client.ObjectList, opts ...client.ListOption) error {
 	options := &client.ListOptions{}
 	options.ApplyOptions(opts)
@@ -55,9 +92,13 @@ func (c *regressionClient) List(_ context.Context, out client.ObjectList, opts .
 		list.Items = nil
 		for _, obj := range c.objects {
 			u, ok := obj.(*upgradev1alpha1.HostedClusterUpgrade)
-			if ok && (options.Namespace == "" || u.Namespace == options.Namespace) && (options.FieldSelector == nil || options.FieldSelector.Matches(fields.Set{controlPlaneNamespaceField: WorkerControlPlaneNamespace(u.Namespace, u.Name)})) {
-				list.Items = append(list.Items, *u.DeepCopy())
+			if !ok || (options.Namespace != "" && u.Namespace != options.Namespace) {
+				continue
 			}
+			if !matchesHCUFieldSelector(options.FieldSelector, u) {
+				continue
+			}
+			list.Items = append(list.Items, *u.DeepCopy())
 		}
 		return nil
 	}
@@ -100,10 +141,15 @@ func (c *regressionClient) Delete(_ context.Context, obj client.Object, _ ...cli
 			return nil
 		}
 	}
-	return fmt.Errorf("object not found: %s", obj.GetName())
+	return apierrors.NewNotFound(schema.GroupResource{Resource: "test"}, obj.GetName())
 }
 
 func (c *regressionClient) Create(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
+	for _, old := range c.objects {
+		if client.ObjectKeyFromObject(old) == client.ObjectKeyFromObject(obj) && reflect.TypeOf(old) == reflect.TypeOf(obj) && old.GetObjectKind().GroupVersionKind() == obj.GetObjectKind().GroupVersionKind() {
+			return apierrors.NewAlreadyExists(schema.GroupResource{Resource: "test"}, obj.GetName())
+		}
+	}
 	if obj.GetUID() == "" {
 		obj.SetUID(types.UID(obj.GetName() + "-uid"))
 	}
@@ -546,5 +592,53 @@ func TestLiveNodePoolGroupReorganization(t *testing.T) {
 	if got.Status.Phase != upgradev1alpha1.PhaseCompleted || len(got.Status.NodePoolStatuses) != 3 ||
 		got.Status.NodePoolStatuses[0].Name != "pool-extra" || got.Status.NodePoolStatuses[0].Group != "az3" {
 		t.Fatalf("completed cluster did not enroll new target-aligned pool in group order: %+v", got.Status.NodePoolStatuses)
+	}
+}
+
+func TestRegressionClientHCUFieldSelectorRequirements(t *testing.T) {
+	ctx := context.Background()
+	withCMs := regressionHCU(upgradev1alpha1.PhasePreflightChecks)
+	withCMs.Name = "cluster-with-cms"
+	withCMs.Spec.NodePoolGroups = []upgradev1alpha1.NodePoolGroupSpec{{
+		Name:   "default",
+		Config: &[]corev1.LocalObjectReference{{Name: "cm-a"}, {Name: "cm-b"}},
+	}}
+	withoutCMs := regressionHCU(upgradev1alpha1.PhasePreflightChecks)
+	withoutCMs.Name = "cluster-no-cms"
+
+	c := &regressionClient{objects: []client.Object{withCMs, withoutCMs}}
+
+	var list upgradev1alpha1.HostedClusterUpgradeList
+	if err := c.List(ctx, &list, client.MatchingFields{sourceConfigMapField: "clusters/cm-b"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 1 || list.Items[0].Name != "cluster-with-cms" {
+		t.Fatalf("multi-value sourceConfigMapField match got %+v", list.Items)
+	}
+
+	// Absent keys MUST NOT be coerced to "".
+	if err := c.List(ctx, &list, client.MatchingFields{sourceConfigMapField: ""}); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("empty-string selector falsely matched HCU without source ConfigMaps: %+v", list.Items)
+	}
+
+	if err := c.List(ctx, &list, client.MatchingFieldsSelector{Selector: fields.OneTermNotEqualSelector(sourceConfigMapField, "clusters/cm-a")}); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 1 || list.Items[0].Name != "cluster-no-cms" {
+		t.Fatalf("NotEquals selector got %+v, want [cluster-no-cms]", list.Items)
+	}
+
+	combined := fields.AndSelectors(
+		fields.OneTermEqualSelector(controlPlaneNamespaceField, "clusters-cluster-with-cms"),
+		fields.OneTermEqualSelector(sourceConfigMapField, "clusters/missing"),
+	)
+	if err := c.List(ctx, &list, client.MatchingFieldsSelector{Selector: combined}); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("combined AND selector falsely matched partial field: %+v", list.Items)
 	}
 }

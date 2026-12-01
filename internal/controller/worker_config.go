@@ -8,6 +8,7 @@ import (
 	upgradev1alpha1 "github.com/duritong/hypershift-upgrade-coordinator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"maps"
 )
 
 // extractLocalRefs extracts []corev1.LocalObjectReference from an unstructured spec field.
@@ -232,10 +233,31 @@ func (r *HostedClusterUpgradeReconciler) recordMirrorRolloutBaselines(ctx contex
 	return r.persistUpgradeStatus(ctx, hcu)
 }
 
+func specHasManagedConfigFields(spec upgradev1alpha1.HostedClusterUpgradeSpec) bool {
+	for _, g := range spec.NodePoolGroups {
+		if g.Config != nil || g.TuningConfig != nil {
+			return true
+		}
+	}
+	for _, p := range spec.NodePoolConfigs {
+		if p.Config != nil || p.TuningConfig != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *HostedClusterUpgradeReconciler) specPlanDigests(ctx context.Context, hcu *upgradev1alpha1.HostedClusterUpgrade) (map[string]string, error) {
+	if !specHasManagedConfigFields(hcu.Spec) {
+		return nil, nil
+	}
+	return upgradev1alpha1.ComputePlanDigests(ctx, r.configReader(), hcu)
+}
+
 // clearRevertedMirrorRolloutBaselines drops the rollout-hash advance requirement when
 // HostedCluster.spec.imageContentSources matches the mirror set that produced the pool's
 // current rollout hash (e.g. reverted spec after a failed HC write or while workers were locked).
-func clearRevertedMirrorRolloutBaselines(hcu *upgradev1alpha1.HostedClusterUpgrade, uHC *unstructured.Unstructured, clusterNodePools []unstructured.Unstructured) {
+func clearRevertedMirrorRolloutBaselines(hcu *upgradev1alpha1.HostedClusterUpgrade, uHC *unstructured.Unstructured, clusterNodePools []unstructured.Unstructured, cmDigests map[string]string) {
 	if !hcImageContentSourcesMatch(uHC, hcu.Spec.ControlPlane.ImageContentSources) {
 		return
 	}
@@ -255,41 +277,51 @@ func clearRevertedMirrorRolloutBaselines(hcu *upgradev1alpha1.HostedClusterUpgra
 		}
 		status.BaselineRolloutConfig = ""
 		status.BaselineMirrorHash = ""
-		desiredCfg, desiredTuning := upgradev1alpha1.ResolveNodePoolDesiredConfig(hcu.Spec, nodePoolGroupName(np), np.GetName())
-		if !npConfigNeedsUpdate(np, desiredCfg, desiredTuning) {
+		desiredCfg, desiredTuning, complete := upgradev1alpha1.ResolveNodePoolSnapshotConfig(hcu.Name, hcu.Spec, nodePoolGroupName(np), np.GetName(), cmDigests)
+		if complete && !npConfigNeedsUpdate(np, desiredCfg, desiredTuning) {
 			status.ConfigRollout = false
 		}
 	}
 }
 
 func (r *HostedClusterUpgradeReconciler) hasUnappliedNodePoolConfigs(ctx context.Context, hcu *upgradev1alpha1.HostedClusterUpgrade) (bool, error) {
+	if !specHasManagedConfigFields(hcu.Spec) {
+		return false, nil
+	}
+	cmDigests, err := r.specPlanDigests(ctx, hcu)
+	if err != nil {
+		return false, err
+	}
 	pools, err := r.listClusterNodePools(ctx, hcu.Namespace, hcu.Name)
 	if err != nil {
 		return false, err
 	}
 	for i := range pools.Items {
 		np := &pools.Items[i]
-		desiredCfg, desiredTuning := upgradev1alpha1.ResolveNodePoolDesiredConfig(hcu.Spec, nodePoolGroupName(np), np.GetName())
-		if npConfigNeedsUpdate(np, desiredCfg, desiredTuning) {
+		desiredCfg, desiredTuning, complete := upgradev1alpha1.ResolveNodePoolSnapshotConfig(hcu.Name, hcu.Spec, nodePoolGroupName(np), np.GetName(), cmDigests)
+		if !complete || npConfigNeedsUpdate(np, desiredCfg, desiredTuning) {
 			return true, nil
 		}
 	}
 	return false, nil
 }
 
-// Completion is published only after both validation and finalizer cleanup succeed.
-func (r *HostedClusterUpgradeReconciler) completeConfigurationPlan(ctx context.Context, hcu *upgradev1alpha1.HostedClusterUpgrade) error {
-	reader := r.APIReader
-	if reader == nil {
-		reader = r.Client
-	}
-	digests, err := upgradev1alpha1.ValidateUpgradePlanConfigs(ctx, reader, hcu)
+// Completion is published only after both validation and snapshot garbage collection succeed.
+func (r *HostedClusterUpgradeReconciler) completeConfigurationPlan(ctx context.Context, hcu *upgradev1alpha1.HostedClusterUpgrade, cmDigests map[string]string) (bool, error) {
+	digests, err := upgradev1alpha1.ValidateUpgradePlanConfigs(ctx, r.configReader(), hcu)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := r.reconcileConfigProtection(ctx, hcu, true); err != nil {
-		return err
+	if !(len(digests) == 0 && len(cmDigests) == 0 || maps.Equal(digests, cmDigests)) {
+		return false, nil
+	}
+	snapshotDigests, err := r.reconcileConfigSnapshots(ctx, hcu, true)
+	if err != nil {
+		return false, err
+	}
+	if !maps.Equal(snapshotDigests, cmDigests) {
+		return false, nil
 	}
 	hcu.Status.CompletedPlanHash = upgradev1alpha1.ComputePlanHash(hcu.Spec, digests)
-	return nil
+	return true, nil
 }

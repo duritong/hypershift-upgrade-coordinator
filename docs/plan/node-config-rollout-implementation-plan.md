@@ -11,21 +11,21 @@
 
 Upstream HyperShift triggers worker rollouts not only when `NodePool.spec.release.image` changes, but also when node-level configuration or image mirror configuration changes:
 1. **Per-NodePool configuration:** `NodePool.spec.config[]` (`MachineConfig`, `KubeletConfig`, `ContainerRuntimeConfig`, `ImageDigestMirrorSet`, `ImageContentSourcePolicy`, `ClusterImagePolicy`) and `NodePool.spec.tuningConfig[]` (`Tuned`, `PerformanceProfile`).
-2. **Cluster-wide configuration:** `HostedCluster.spec.imageContentSources[]` (propagated to guest `ImageDigestMirrorSet/cluster` by HCCO and to `<hc_ns>-<hc_name>/ignition-config-image-content-sources` by CPO, altering every `NodePool`'s rollout hash simultaneously).
+2. **Cluster-wide configuration:** `HostedCluster.spec.imageContentSources[]` (propagated to guest `ImageDigestMirrorSet/cluster` by HCCO and to `<hc_ns>-<hc_name>/ignition-config-40-image-content-source` by CPO, altering every `NodePool`'s rollout hash simultaneously).
 
-Without coordinator orchestration, merging a configuration or IDMS update in GitOps immediately triggers concurrent node replacements or in-place MCD drains across NodePools during business hours, and Kustomize hash rotation with ArgoCD `prune: true` prematurely deletes outgoing `ConfigMap`s while waiting NodePools still reference them.
+Without coordinator orchestration, merging a configuration or IDMS update in GitOps (including in-place edits to mutable `ConfigMap`s) immediately triggers concurrent node replacements or in-place MCD drains across NodePools during business hours, while forcing users to manage hash-suffixed `immutable: true` `ConfigMap`s with `Prune=false` creates manual GitOps burden and orphan accumulation.
 
 ### Goals
 1. **Single-Singleton Orchestration:** Extend `HostedClusterUpgrade` (keeping its 1:1 `HostedCluster` naming/UID lock model) to orchestrate **config-only rollouts** (`samePayload` release image) and **combined release + config rollouts** (single reboot/replacement per node) across `spec.nodePoolGroups` schedules and `spec.rolloutPolicy.maxParallelNodePools`.
 2. **Safe Cluster Bootstrapping & Brownfield Adoption:** Support Day-1 cluster creation (zero mutations during `Phase: Installing`, zero-rollout adoption once installed), incremental brownfield onboarding (`nil` pointer slices = unmanaged), and Day-$N$ new `NodePool` additions via single-source GitOps templating.
-3. **In-Use `ConfigMap` Finalizer Protection:** Protect referenced `ConfigMap`s against premature ArgoCD `prune: true` deletion using a deterministic per-HCU finalizer without requiring cluster-wide `ConfigMap` `list`/`watch` permissions or informers.
+3. **HUC-Managed Snapshot `ConfigMap`s & Automatic Garbage Collection:** Accept plain mutable (or immutable) source `ConfigMap`s in Git, watch source `ConfigMap` metadata (`OnlyMetadata`) while keeping full `ConfigMap` payloads uncached (`DisableFor: ConfigMap`), materialize cluster-isolated `immutable: true` snapshot `ConfigMap`s (`<base>-huc-<10hex>`, persisted write-ahead in `status.managedConfigMaps`), point live `NodePool.spec.config`/`tuningConfig` exclusively at HUC snapshots, and automatically delete superseded snapshots upon rollout convergence.
 4. **Zero-Trust Config Completion & CAPI v1.14+ Compatibility:** Prove config rollout convergence via HyperShift rollout/payload hashes, CAPI child `MachineSet` revisions (replacing broken CAPI v1.14+ `v1beta2.upToDateReplicas`), `InPlace` MCD failure detection, and CPO core-config materialization gates.
 
 ### Explicit Non-Goals
 - **No second CRD:** A separate CRD would contend with `HostedClusterUpgrade` over `NodePool.spec.pausedUntil`, `worker-lock-owner` UID annotations, guest-observer Secrets, and Prometheus gauge series.
 - **No steady-state `pausedUntil: "true"` at rest:** In HyperShift (`capi.go:395-427`), `NodePool.spec.pausedUntil` stamps `cluster.x-k8s.io/paused: "true"` onto `MachineDeployment` and `MachineSet`, which freezes Cluster Autoscaler, replica scaling, and `MachineHealthCheck` auto-repair. Worker locks must exist only during active HUC rollouts and be restored upon `Completed` or HCU deletion.
 - **No `ImageTagMirrorSet` (`ITMS`) in `NodePool.spec.config`:** Upstream `defaultAndValidateConfigManifest` (`hypershift-operator/controllers/nodepool/config.go:448-484`) rejects `ImageTagMirrorSet`.
-- **No fleet-wide `ConfigMap` informer/cache:** All `ConfigMap` reads/patches must bypass the controller-runtime cache.
+- **No full-payload fleet-wide `ConfigMap` informer/cache:** Full `ConfigMap` payloads remain uncached (`DisableFor: ConfigMap`); source `ConfigMap` change detection uses lightweight `PartialObjectMetadata` (`builder.OnlyMetadata`) watches, while payload reads/creates/deletes bypass the full-object cache.
 
 ---
 
@@ -46,7 +46,7 @@ Implementers must preserve compatibility with these verified upstream `NodePoolR
    - **At line 465 (when paused)**: `capi.Pause()` sets `cluster.x-k8s.io/paused: "true"` on `MachineDeployment`/`MachineSet` and returns early before `token.Reconcile()` and `capi.Reconcile()`.
    - **Reactive pausing does not stop `InPlace` (`inplaceupgrader.go:80-107`)**: Once `nodePoolTargetConfigVersion` is written to a `MachineSet`, HCCO's `inplaceupgrader` ignores `cluster.x-k8s.io/paused` and drains/updates all nodes in that pool. Cluster-wide `HostedCluster` config mutations **must** lock all `NodePool`s *before* mutating `HostedCluster.spec`.
 3. **CPO Core-Config Materialization (`hostedcontrolplane_controller.go:2633-2655`, `config.go:335-364`)**:
-   - `HostedCluster.spec.imageContentSources` is reconciled asynchronously by CPO into ConfigMap `ignition-config-image-content-sources` (label `hypershift.openshift.io/core-ignition-config: "true"`) in `<hc_ns>-<hc_name>` (or deleted when empty). `NodePoolReconciler` wakes immediately on `HostedCluster` events—potentially *before* CPO writes `ignition-config-image-content-sources`—and `enqueueNodePoolsForConfig` (`nodepool_controller.go:1134-1147`) has an upstream namespace mismatch (`cm.Namespace` vs `<hc_ns>`). HUC must fence worker rollout entry until CPO materializes (or deletes) `ignition-config-image-content-sources`.
+   - `HostedCluster.spec.imageContentSources` is reconciled asynchronously by CPO into ConfigMap `ignition-config-40-image-content-source` (label `hypershift.openshift.io/core-ignition-config: "true"`) in `<hc_ns>-<hc_name>` (or deleted when empty). `NodePoolReconciler` wakes immediately on `HostedCluster` events—potentially *before* CPO writes `ignition-config-40-image-content-source`—and `enqueueNodePoolsForConfig` (`nodepool_controller.go:1134-1147`) has an upstream namespace mismatch (`cm.Namespace` vs `<hc_ns>`). HUC must fence worker rollout entry until CPO materializes (or deletes) `ignition-config-40-image-content-source`.
 4. **Sysctl-Only `Tuned` vs Boot/Kernel `TuningConfig` (`config.go:245-252`, `nto.go:349-416`)**:
    - `ConfigGenerator` hashes `hypershift.openshift.io/nto-generated-machine-config: "true"` ConfigMaps, **not** `NodePool.spec.tuningConfig` directly. A daemon/sysctl-only `Tuned` change updates guest `Tuned` pods without changing `RolloutHashWithoutVersion()` or `nodePoolCurrentConfigVersion`, whereas `PerformanceProfile` / boot `Tuned` changes emit `nto-generated-machine-config` ConfigMaps and surface `performance.operator.openshift.io/Progressing` and `/Degraded` conditions on the `NodePool`.
 5. **CAPI v1.14+ `Replace` Completion (`nodepool_controller.go:957-1019`)**:
@@ -106,20 +106,22 @@ type NodePoolGroupSpec struct {
 
 	// Config optionally manages NodePool.spec.config for pools in this group
 	// unless overridden for a specific pool in spec.nodePoolConfigs.
-	// Referenced ConfigMaps must exist in the HostedCluster namespace and set immutable: true.
+	// Referenced source ConfigMaps must exist in the HostedCluster namespace; HUC snapshots their
+	// payloads into immutable ConfigMaps and garbage-collects superseded snapshots after rollout.
 	// +optional
 	// +nullable
 	// +listType=atomic
-	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:MaxItems=10
 	Config *[]corev1.LocalObjectReference `json:"config,omitempty"`
 
 	// TuningConfig optionally manages NodePool.spec.tuningConfig for pools in this group
 	// unless overridden for a specific pool in spec.nodePoolConfigs.
-	// Referenced ConfigMaps must exist in the HostedCluster namespace and set immutable: true.
+	// Referenced source ConfigMaps must exist in the HostedCluster namespace; HUC snapshots their
+	// payloads into immutable ConfigMaps and garbage-collects superseded snapshots after rollout.
 	// +optional
 	// +nullable
 	// +listType=atomic
-	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:MaxItems=10
 	TuningConfig *[]corev1.LocalObjectReference `json:"tuningConfig,omitempty"`
 }
 
@@ -134,14 +136,14 @@ type NodePoolConfigSpec struct {
 	// +optional
 	// +nullable
 	// +listType=atomic
-	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:MaxItems=10
 	Config *[]corev1.LocalObjectReference `json:"config,omitempty"`
 
 	// TuningConfig overrides the group-level TuningConfig for this specific NodePool when non-nil.
 	// +optional
 	// +nullable
 	// +listType=atomic
-	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:MaxItems=10
 	TuningConfig *[]corev1.LocalObjectReference `json:"tuningConfig,omitempty"`
 }
 ```
@@ -158,10 +160,11 @@ Add to `HostedClusterUpgradeSpec`:
 	NodePoolConfigs []NodePoolConfigSpec `json:"nodePoolConfigs,omitempty"`
 ```
 
-**Resolution Precedence (`ResolveNodePoolDesiredConfig` helper in `api/v1alpha1/helpers.go`)**:
+**Resolution Precedence & Snapshot Mapping (`ResolveNodePoolDesiredConfig`, `SnapshotConfigMapName`, `ResolveNodePoolSnapshotConfig` in `api/v1alpha1/`)**:
 - For a `NodePool` in group $G$:
   - `desiredConfig`: if a matching `spec.nodePoolConfigs[name]` has `Config != nil`, use it; else use `groupSpec[G].Config` (`nil` if group $G$ was implicitly appended `"default"` or had `Config == nil`).
   - `desiredTuningConfig`: if a matching `spec.nodePoolConfigs[name]` has `TuningConfig != nil`, use it; else use `groupSpec[G].TuningConfig`.
+  - `ResolveNodePoolSnapshotConfig(clusterName, spec, groupName, poolName, cmDigests)` maps each source `LocalObjectReference` to its deterministic HUC snapshot name `SnapshotConfigMapName(clusterName, sourceName, isTuning, contentDigest)` (`<base>-huc-<10hex>`, `<= 63` chars, DNS-1123 valid), returning an empty `Name: ""` sentinel and `complete=false` if any referenced source digest is missing.
 
 ### 3.2 Status Additions (`hostedclusterupgrade_types.go`)
 
@@ -174,24 +177,30 @@ Add to `HostedClusterUpgradeStatus`:
 	// +kubebuilder:validation:MaxLength=64
 	CompletedPlanHash string `json:"completedPlanHash,omitempty"`
 
-	// ProtectedConfigMaps lists ConfigMap names in the HostedCluster namespace on which
-	// this coordinator may currently hold an in-use finalizer. Persisted before adding
-	// finalizers so cleanup never requires cluster-wide ConfigMap list permissions.
+	// ManagedConfigMaps lists immutable snapshot ConfigMap names in the HostedCluster namespace
+	// created by this coordinator, persisted write-ahead before creation and deleted once superseded.
 	// +optional
 	// +listType=set
-	// +kubebuilder:validation:MaxItems=256
-	ProtectedConfigMaps []string `json:"protectedConfigMaps,omitempty"`
+	// +kubebuilder:validation:MaxItems=4096
+	ManagedConfigMaps []string `json:"managedConfigMaps,omitempty"`
 ```
 
 Add to `NodePoolUpgradeStatus`:
 ```go
 	// BaselineRolloutConfig records hypershift.openshift.io/nodePoolCurrentRolloutConfig
-	// prior to actuating a rollout that must produce a new RolloutHashWithoutVersion
-	// (e.g. HostedCluster imageContentSources or NodePool.spec.config MachineConfig changes).
-	// Cleared when the pool completes.
+	// before changing HostedCluster imageContentSources. Mirror rollouts must
+	// advance this hash; NodePool config/tuning reference changes alone do not
+	// establish a baseline, since identical-payload snapshot adoption keeps the hash.
+	// Cleared when the pool completes or the mirror change is reverted.
 	// +optional
 	// +kubebuilder:validation:MaxLength=64
 	BaselineRolloutConfig string `json:"baselineRolloutConfig,omitempty"`
+
+	// BaselineMirrorHash records the canonical digest of HostedCluster.spec.imageContentSources
+	// prior to a mirror change so reverting mirrors back to baseline clears BaselineRolloutConfig.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	BaselineMirrorHash string `json:"baselineMirrorHash,omitempty"`
 
 	// ConfigRollout tracks whether this pool is actively rolling out a configuration change
 	// so node progress telemetry uses config-hash counts rather than OCP version counts alone.
@@ -213,7 +222,7 @@ Both admission (`api/v1alpha1/hostedclusterupgrade_webhook.go`) and controller p
    - Reject empty/whitespace entries in `mirrors`.
 2. **`nodePoolGroups[].config` / `tuningConfig` and `nodePoolConfigs[]`**:
    - Reject duplicate `nodePoolConfigs[].name`.
-   - Reject empty `LocalObjectReference.Name` or duplicate `ConfigMap` names within the same `config` list or within the same `tuningConfig` list.
+   - Reject empty `LocalObjectReference.Name`, >10 items per `config` or `tuningConfig` list, or duplicate `ConfigMap` names within the same `config` list or within the same `tuningConfig` list.
 
 ### 4.2 Cluster-Aware Validation (`validateUpgradeSpec` & `validateUpgradePlan`)
 1. **Webhook `ValidateUpdate` fix (`hostedclusterupgrade_webhook.go:68-82`)**:
@@ -221,73 +230,57 @@ Both admission (`api/v1alpha1/hostedclusterupgrade_webhook.go`) and controller p
    - Reject non-empty `spec.intermediateReleaseImage` on same-version (`samePayload`) config rollouts (already enforced by `ValidateUpgradePath`; add explicit test).
 2. **`nodePoolConfigs[].name` membership check**:
    - Every `name` in `spec.nodePoolConfigs` must match an existing `NodePool` in `hcu.Namespace` with `spec.clusterName == hcu.Name`. Reject unknown or foreign-cluster `NodePool` names so typos fail closed instead of silently skipping config rollout.
-3. **Referenced `ConfigMap` Verification (`internal/controller/config_validation.go`, shared or mirrored in `api/v1alpha1`)**:
-   For every `ConfigMap` referenced in desired `config` or `tuningConfig`:
+3. **Referenced Source `ConfigMap` Verification (`api/v1alpha1/config_validation.go`)**:
+   For every source `ConfigMap` referenced in desired `config` or `tuningConfig`:
    - Fetch `&corev1.ConfigMap{}` in `hcu.Namespace` via uncached reader.
    - Must exist (`NotFound` $\rightarrow$ reject/block).
    - Must have `cm.DeletionTimestamp.IsZero()` (`!IsZero()` $\rightarrow$ reject targeting a terminating `ConfigMap`).
-   - Must set `cm.Immutable != nil && *cm.Immutable == true` (prevents out-of-band `.data` mutations from triggering uncoordinated HyperShift rollouts behind HUC's back).
-   - **Payload key & GVK validation**:
-     - If referenced in `config`: `cm.Data["config"]` must be non-empty multi-doc YAML where every non-empty YAML document decodes to a supported `apiVersion`/`kind`:
+   - May be **mutable or immutable** (`ValidateConfigMapPayload` accepts both, while rejecting HUC-managed snapshots labeled `upgrade.huc.0xshift.dev/managed-config-snapshot=true` so HUC never snapshots or garbage-collects its own spec input).
+   - **Payload key, GVK & singleton validation**:
+     - If referenced in `config`: `cm.Data["config"]` must be non-empty multi-doc YAML where every non-empty YAML document decodes to a supported `apiVersion`/`kind`, with **at most 1 `KubeletConfig` per `NodePool`** across all referenced `config` `ConfigMap`s:
        - `machineconfiguration.openshift.io/v1`: `MachineConfig`, `KubeletConfig`, `ContainerRuntimeConfig`
        - `config.openshift.io/v1`: `ImageDigestMirrorSet`, `ClusterImagePolicy`
        - `config.openshift.io/v1alpha1`: `ClusterImagePolicy`
        - `operator.openshift.io/v1alpha1`: `ImageContentSourcePolicy`
        (Explicitly reject `ImageTagMirrorSet` with a clear message stating HyperShift `NodePool.spec.config` does not support `ImageTagMirrorSet`).
-     - If referenced in `tuningConfig`: `cm.Data["tuning"]` must be non-empty multi-doc YAML where every non-empty document decodes to `tuned.openshift.io/v1` `Tuned` or `performance.openshift.io/v1` / `v2` `PerformanceProfile`.
+     - If referenced in `tuningConfig`: `cm.Data["tuning"]` must contain **exactly one** YAML document decoding to `tuned.openshift.io/v1` `Tuned` or `performance.openshift.io/v2` `PerformanceProfile` (with at most 1 `PerformanceProfile` per `NodePool`).
 
 ---
 
-## 5. Cache Routing, RBAC & In-Use `ConfigMap` Finalizer Lifecycle
+## 5. Cache Routing, RBAC & HUC-Managed Snapshot `ConfigMap` Lifecycle
 
-### 5.1 Zero-Informer Cache Routing (`cmd/main.go`) & RBAC (`config/rbac/role.yaml`)
-1. **`cmd/main.go:102`**: Configure `DisableFor` on the manager client so typed `&corev1.ConfigMap{}` `Get`/`Update`/`Patch` calls in both the webhook and reconciler go directly to the API server without starting a cluster-wide `ConfigMap` informer:
-   ```go
-   Client: client.Options{
-       Cache: &client.CacheOptions{
-           Unstructured: true,
-           DisableFor:   []client.Object{&corev1.ConfigMap{}},
-       },
-   },
-   ```
-   *(Never access `ConfigMap`s as `*unstructured.Unstructured` through `r.Client`; always use typed `&corev1.ConfigMap{}` or `r.APIReader`.)*
-2. **RBAC (`hostedclusterupgrade_controller.go:237`)**:
-   - Change `//+kubebuilder:rbac:groups="",resources=configmaps,verbs=get` to:
-     `//+kubebuilder:rbac:groups="",resources=configmaps,verbs=get;update;patch`
-   - Do **not** add `list`, `watch`, `create`, or `delete` on `configmaps`.
-   - Extend `internal/controller/rbac_config_test.go` to assert that `configmaps` in `config/rbac/role.yaml` has **only** `get`, `update`, `patch`.
+### 5.1 Metadata-Only Watch, Uncached Payloads (`cmd/main.go`) & RBAC (`config/rbac/role.yaml`)
+1. **`cmd/main.go` & Controller Watch**:
+   - Keep `DisableFor: []client.Object{&corev1.ConfigMap{}}` on the manager client so typed `&corev1.ConfigMap{}` `Get`/`Create`/`Delete` calls in both the webhook and reconciler bypass the controller-runtime cache without caching full `ConfigMap` `.data` payloads across the fleet:
+     ```go
+     Client: client.Options{
+         Cache: &client.CacheOptions{
+             Unstructured: true,
+             DisableFor:   []client.Object{&corev1.ConfigMap{}},
+         },
+     },
+     ```
+   - Register a lightweight `Watches(&metav1.PartialObjectMetadata{TypeMeta: v1/ConfigMap}, ..., builder.OnlyMetadata, builder.WithPredicates(sourceConfigMapPredicate))` in `HostedClusterUpgradeReconciler.SetupWithManager` (filtering out `upgrade.huc.0xshift.dev/managed-config-snapshot=true` to suppress self-wakeups), mapping source `ConfigMap` changes in `<hc_namespace>` via `spec.sourceConfigMaps` field index back to referencing `HostedClusterUpgrade` resources so in-place GitOps updates immediately enqueue reconciliation.
+2. **RBAC (`hostedclusterupgrade_controller.go` & `config/rbac/role.yaml`)**:
+   - Set `//+kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;delete` (no `update` or `patch`—HUC never mutates user source `ConfigMap`s or immutable snapshots).
+   - Extend `internal/controller/rbac_config_test.go` to assert that `configmaps` in `config/rbac/role.yaml` grants `get`, `list`, `watch`, `create`, `delete` and omits `update` and `patch`.
 
-### 5.2 Deterministic Per-HCU Finalizer Design (`internal/controller/config_protection.go`)
-Multiple `HostedCluster`s live in the same namespace (e.g. `clusters`) and may share an immutable `ConfigMap` (e.g. `clusters/corp-chrony-v1`). A single global finalizer string would allow `cluster-a` to strip protection while `cluster-b` still needs the `ConfigMap`.
+### 5.2 Cluster-Isolated Snapshot Materialization & Automatic Garbage Collection
+Multiple `HostedCluster`s in `<hc_namespace>` (e.g. `clusters`) may reference the same source `ConfigMap` (e.g. `clusters/corp-chrony`). HUC isolates every cluster's snapshots by hashing `clusterName`, `sourceName`, role (`config` vs `tuning`), and `ConfigMapContentDigest(cm)` (`sha256(cm.Data["config"] + "\x00" + cm.Data["tuning"])`):
 
-- **Finalizer key format:**
-  ```go
-  func configInUseFinalizer(namespace, name string) string {
-      sum := sha256.Sum256([]byte(namespace + "/" + name))
-      return fmt.Sprintf("upgrade.huc.0xshift.dev/in-use-%x", sum[:8]) // 47 chars (< 63 limit)
-  }
-  ```
-  - Keying on `namespace/name` (rather than `UID`) is both multi-cluster-isolated and deterministic across `HostedClusterUpgrade` deletion/recreation.
-- **Which `ConfigMap`s must be protected (`activeProtectedSet`)**:
-  - `specSet`: all `ConfigMap` names referenced anywhere in `hcu.Spec.NodePoolGroups` and `hcu.Spec.NodePoolConfigs`.
-  - `liveSet`: for every `NodePool` of `hcu.Name` where HUC manages `config` or `tuningConfig` (or holds an active lock/rollout), all `ConfigMap` names currently in `np.spec.config[]` and `np.spec.tuningConfig[]`.
-  - `desiredProtected = union(specSet, liveSet)`.
-- **Crash-Safe Two-Step Attach Protocol**:
-  1. If `desiredProtected` contains any name not yet in `hcu.Status.ProtectedConfigMaps`:
-     - Append and sort `hcu.Status.ProtectedConfigMaps = sortedUnion(hcu.Status.ProtectedConfigMaps, desiredProtected)` and persist via `r.persistUpgradeStatus(ctx, hcu)` **before** patching any `ConfigMap` finalizer. (Ensures `HCU` deletion can always discover and release every finalizer without `configmaps: list`).
-  2. For each `cmName` in `desiredProtected`:
-     - `GET` `&corev1.ConfigMap{Namespace: hcu.Namespace, Name: cmName}`.
-     - If `cm.DeletionTimestamp.IsZero()` and `!controllerutil.ContainsFinalizer(cm, fin)`: add `fin` and `Patch` with optimistic concurrency (`client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})` inside `retry.RetryOnConflict`).
-     - *(Note: Kubernetes API server forbids adding new finalizers to an object that already has `deletionTimestamp != nil`. Attaching the finalizer when `HCU` adopts/validates `cm-v1` happens **before** Day-2 PR merge sets `deletionTimestamp` on `cm-v1`.)*
-- **Safe Release Protocol (Outgoing `ConfigMap`s)**:
-  - Candidate release set: `candidates = hcu.Status.ProtectedConfigMaps \ desiredProtected`.
-  - **Safety gate before removing `fin` from `cmName`:** Not only must `cmName` be absent from `desiredProtected` (meaning no `NodePool` of `hcu.Name` still lists `cmName` in `np.spec.config`/`tuningConfig`), **every `NodePool` of `hcu.Name` must also be positively converged (`assessments[np.Name].complete == true`)**—or at minimum no `NodePool` has an incomplete rollout—so HyperShift has already generated the replacement `token`/`user-data` Secrets and stopped reading `cmName`.
-  - Once safe: `GET` `cmName`; if `IsNotFound`, remove `cmName` from `hcu.Status.ProtectedConfigMaps`; else remove `fin` via optimistic-concurrency `Patch`, then remove `cmName` from `hcu.Status.ProtectedConfigMaps`.
-- **Pause & Deletion Rules**:
-  - When `HostedClusterUpgrade` is paused (`spec.pausedUntil` active): **do not add or remove `ConfigMap` finalizers** (strict observe-only mode; existing finalizers stay intact so paused mid-rollout upgrades remain protected against ArgoCD pruning).
-  - When `!hcu.DeletionTimestamp.IsZero()` (`hostedclusterupgrade_controller.go:273-299`):
-    - Before removing `workerLocksFinalizer` (`upgrade.huc.0xshift.dev/worker-locks`) from `hcu`, iterate over `union(hcu.Status.ProtectedConfigMaps, specSet, allClusterNodePoolConfigRefs)` and remove `configInUseFinalizer(hcu.Namespace, hcu.Name)` from each existing `ConfigMap` (ignoring `IsNotFound`). Only remove `workerLocksFinalizer` after all `NodePool` locks are restored **and** all `ConfigMap` finalizers owned by `hcu` are removed.
-    - Update the ArgoCD Lua `deletionMessage` in `docs/gitops.md` (and `argocd_health_test.go` / samples if asserted) if helpful, keeping the single `upgrade.huc.0xshift.dev/worker-locks` finalizer on `HostedClusterUpgrade` for backward compatibility with existing terminating resources.
+- **Snapshot naming & metadata**:
+  - Name: `SnapshotConfigMapName(clusterName, sourceName, isTuning, contentDigest)` $\rightarrow$ `<base>-huc-<10hex>` (`<= 63` chars, DNS-1123 subdomain valid).
+  - `Immutable: ptr.To(true)` with only the relevant payload key (`config` or `tuning`).
+  - Label: `upgrade.huc.0xshift.dev/managed-config-snapshot: "true"`.
+  - Annotations: `upgrade.huc.0xshift.dev/owner: "<ns>/<name>"` and `upgrade.huc.0xshift.dev/source-configmap: "<source>"`.
+- **Write-Ahead Snapshot Creation Protocol**:
+  1. Compute all desired `<base>-huc-<10hex>` snapshot names for the cluster's `NodePool`s. If any desired snapshot name is not yet present in `hcu.Status.ManagedConfigMaps`, append/sort `hcu.Status.ManagedConfigMaps` and persist status **before** calling `r.Create` on the snapshot `ConfigMap`s.
+  2. Create missing snapshot `ConfigMap`s (`immutable: true`), treating `AlreadyExists` as idempotent success after verifying ownership/immutability.
+  3. Live `NodePool.spec.config` and `spec.tuningConfig` reference **only** `<base>-huc-<10hex>` snapshot `ConfigMap`s, completely decoupling running and waiting `NodePool`s from in-place edits or deletions of user source `ConfigMap`s.
+- **Automatic Garbage Collection (`Completed` & Deletion)**:
+  - **On Rollout Convergence (`Completed`)**: Once all cluster `NodePool`s are positively converged, any snapshot in `hcu.Status.ManagedConfigMaps` (or labeled `upgrade.huc.0xshift.dev/managed-config-snapshot=true` with `upgrade.huc.0xshift.dev/owner=<ns>/<name>`) that is **not** referenced by any `NodePool` of the cluster (and not part of the active desired snapshot set) is `Delete`d (ignoring `IsNotFound`) and pruned from `hcu.Status.ManagedConfigMaps`.
+  - **When Paused (`spec.pausedUntil` active)**: Strict observe-only mode—HUC creates and deletes zero snapshot `ConfigMap`s.
+  - **On `HostedClusterUpgrade` Deletion (`!hcu.DeletionTimestamp.IsZero()`)**: Before removing `upgrade.huc.0xshift.dev/worker-locks`, HUC deletes unused owned snapshot `ConfigMap`s that are not referenced by any live `NodePool` of the cluster, while leaving active snapshots referenced by live `NodePool`s intact so workers never lose their backing `ConfigMap`s.
 
 ---
 
@@ -299,20 +292,20 @@ Define `computePlanHash(hcu, resolvedCMDigests)` in `internal/controller/`:
   1. `hcu.Spec.TargetReleaseImage`
   2. `hcu.Spec.IntermediateReleaseImage`
   3. Canonicalized `hcu.Spec.ControlPlane.ImageContentSources` (`nil` vs `[]` distinguished; `mirrors` sorted if HyperShift treats `mirrors` as set/ordered—preserve exact slice order for `source` and `mirrors` to match `HostedCluster` spec equality)
-  4. Per-group (`nodePoolGroups[]`) and per-pool (`nodePoolConfigs[]`) `Config` and `TuningConfig` `LocalObjectReference` lists, **including each referenced `ConfigMap`'s `UID` + `sha256(data)`** (so even if an immutable `ConfigMap` is deleted and recreated with the same name, `computePlanHash` detects the change).
+  4. Per-group (`nodePoolGroups[]`) and per-pool (`nodePoolConfigs[]`) source `Config` and `TuningConfig` `LocalObjectReference` names plus each referenced source `ConfigMap`'s UID-independent `ConfigMapContentDigest(cm)` (`sha256(data["config"] + "\x00" + data["tuning"])`).
 - **Re-entry check (`hostedclusterupgrade_controller.go:475-491`)**:
   - When `hcu.Status.Phase == PhaseCompleted`:
     - Re-enter (`reset status` preserving `GuestAccess` and foreign conditions, setting `InitialVersion` to current active version) if:
       - `completedImage != hcu.Spec.TargetReleaseImage`, **OR**
       - `hcu.Status.CompletedPlanHash != "" && hcu.Status.CompletedPlanHash != currentPlanHash`, **OR**
-      - `hcu.Status.CompletedPlanHash == ""` (legacy `Completed` CR upgraded to new HUC binary) **and** live `HostedCluster`/`NodePool` managed config fields do not match `hcu.Spec`.
-    - When `hcu.Status.CompletedPlanHash == ""` on a legacy `Completed` CR and no config fields are set (`nil`), back-fill `hcu.Status.CompletedPlanHash = currentPlanHash` in place without resetting `Completed`.
+      - `!hcImageContentSourcesMatch(uHC, hcu.Spec.ControlPlane.ImageContentSources)` **or** `hasUnappliedNodePoolConfigs(ctx, hcu)` (checked unconditionally in `PhaseCompleted` so newly added Day-N `NodePool`s rendered with plain source `ConfigMap` names re-enter to adopt `<base>-huc-<10hex>` snapshots even when `CompletedPlanHash == currentPlanHash`).
+    - When `hcu.Status.CompletedPlanHash == ""` on a legacy `Completed` CR and all live `HostedCluster`/`NodePool` config refs already match, back-fill `hcu.Status.CompletedPlanHash = currentPlanHash` in place without resetting `Completed`.
 - **Mid-flight plan edits (`PhaseUpgradingNodePools`, lines 471–474)**:
   - Reset `PhaseUpgradingNodePools` $\rightarrow$ `PhasePreflightChecks` not only when `ControlPlaneStatus.TargetReleaseImage != Spec.TargetReleaseImage`, but **also** when `hcConfigNeedsChange(uHC, hcu.Spec.ControlPlane.ImageContentSources)` becomes `true` (a cluster-wide IDMS change added mid-flight must lock workers and update `HostedCluster` before releasing more pools).
 
 ### 6.2 Day-1 Cluster Bootstrapping & `PhaseInstalling` Fix
 1. **Day-1 `PhaseInstalling` behavior**:
-   - While `isInstalling == true` (`!hasCompletedVersionHistory(uHC)` or initial setup incomplete), HUC stays in `Phase: Installing` and **must not** acquire worker locks or mutate `HostedCluster` / `NodePool` specs (though `ConfigMap` in-use finalizers *may* be attached once `ConfigMap`s exist, or deferred until `PreflightChecks`—deferring finalizer writes until `PreflightChecks` keeps `Installing` 100% mutation-free on cluster objects, or attaching in `PreflightChecks` right as install finishes).
+   - While `isInstalling == true` (`!hasCompletedVersionHistory(uHC)` or initial setup incomplete), HUC stays in `Phase: Installing` and **must not** acquire worker locks, create snapshots, or mutate `HostedCluster` / `NodePool` specs.
 2. **Fix `PhaseInstalling` exit (`hostedclusterupgrade_controller.go:614-617`)**:
    - Change `if !isInstalling` transition from `PhasePendingSchedule` to **`PhasePreflightChecks`**:
      ```go
@@ -321,7 +314,7 @@ Define `computePlanHash(hcu, resolvedCMDigests)` in `internal/controller/`:
          hcu.Status.Message = "HostedCluster installation complete. Running preflight checks."
      }
      ```
-   - Why: On Day-1 bootstrap (`samePayload(requested, TargetReleaseImage)` and `!hcConfigNeedsChange(uHC, hcu)`), `PhasePreflightChecks` verifies `verifyControlPlane`, CPO `ignition-config-image-content-sources` (if managed), and `guestGate(WorkerEntry)`, then jumps **directly to `PhaseUpgradingNodePools`** without waiting on a stale `controlPlane.startAt` or locking already-converged `NodePool`s. In `reconcileNodePools`, every pool already matches `targetReleaseImage` + `config` + `tuningConfig`, `assessments[np.name].complete` is `true` (line 1453 skips `acquireWorkerLock`), `FinalUpgradeVerification` passes, `CompletedPlanHash` is recorded, and HUC transitions to `Phase: Completed` with **zero spec mutations and zero node restarts**.
+   - Why: On Day-1 bootstrap (`samePayload(requested, TargetReleaseImage)` and `hcImageContentSourcesMatch(uHC, hcu.Spec.ControlPlane.ImageContentSources)`), `PhasePreflightChecks` verifies `verifyControlPlane` (including CPO `ignition-config-40-image-content-source` when managed) and `guestGate(WorkerEntry)`, materializes `<base>-huc-<10hex>` snapshot `ConfigMap`s, and jumps **directly to `PhaseUpgradingNodePools`** without waiting on a stale `controlPlane.startAt`. Each `NodePool` aligns its `spec.config`/`tuningConfig` to the identical-payload HUC snapshot (preserving HyperShift's rendered `RolloutHash` so zero nodes drain or restart), `FinalUpgradeVerification` passes, `CompletedPlanHash` is recorded, and HUC transitions to `Phase: Completed`.
 
 ### 6.3 Cluster-Wide `imageContentSources` Control-Plane Flow
 Define helper `hcImageContentSourcesMatch(uHC *unstructured.Unstructured, desired *[]upgradev1alpha1.ImageContentSource) (bool, error)`:
@@ -344,7 +337,7 @@ When `!hcImageContentSourcesMatch` (either alone with `samePayload` release, or 
    - Extend `verifyControlPlane` (in `controlplane_safety.go`) when `hcu.Spec.ControlPlane.ImageContentSources != nil`:
      1. Require `uHC.status.observedGeneration >= uHC.GetGeneration()` (where `status.conditions` report observedGeneration) and `HostedControlPlane` `metadata.generation` observed (`ValidHostedControlPlaneConfiguration=True` at current generation).
      2. **Verify CPO Core-Ignition `ConfigMap` (`verifyCPOImageContentSourcesConfigMap`)**:
-        - Read `&corev1.ConfigMap{Namespace: WorkerControlPlaneNamespace(hcu.Namespace, hcu.Name), Name: "ignition-config-image-content-sources"}` via `r.APIReader`.
+        - Read `&corev1.ConfigMap{Namespace: WorkerControlPlaneNamespace(hcu.Namespace, hcu.Name), Name: "ignition-config-40-image-content-source"}` via `r.APIReader`.
         - If `len(*desired) == 0`: require `apierrors.IsNotFound(err)` (wait if still present).
         - If `len(*desired) > 0`: require `err == nil`, label `hypershift.openshift.io/core-ignition-config == "true"`, decode `cm.Data["config"]` as `configv1.ImageDigestMirrorSet`, and verify its `spec.imageDigestMirrors` matches `*desired`!
      3. Verify all `ControlPlaneComponent`s report `Available=True` and `RolloutComplete=True`.
@@ -357,14 +350,14 @@ When `!hcImageContentSourcesMatch` (either alone with `samePayload` release, or 
 
 ### 7.1 `reconcileNodePools` Actuation (`internal/controller/hostedclusterupgrade_controller.go`)
 For each `NodePool` in group order:
-1. Resolve `(desiredConfig, desiredTuningConfig)` via `ResolveNodePoolDesiredConfig(hcu.Spec, grpName, np.name)`.
-2. Check whether `npConfigMatches(np.object, desiredConfig, desiredTuningConfig)` is true.
-3. Determine if a **cluster-wide HC config rollout is pending** on this pool:
-   - When `np.ownedLock` holds `worker-lock-quiescent-rollout-config` (`lockedRolloutCfg`) and HyperShift has already set `UpdatingConfig=True` on the paused pool (because CPO updated `ignition-config-image-content-sources`), `pendingHCConfigRollout = true`.
+1. Resolve `(desiredConfig, desiredTuningConfig, complete)` via `ResolveNodePoolSnapshotConfig(hcu.Name, hcu.Spec, grpName, np.name, cmDigests)`, using the digests returned by snapshot materialization for both assessment and actuation. Do not re-read mutable sources to select snapshot names after materialization: live specs must reference the snapshots actually verified or created.
+2. Check whether `complete && npConfigMatches(np.object, desiredConfig, desiredTuningConfig)` is true.
+3. Preserve any **cluster-wide HC config rollout proof** recorded before changing `HostedCluster.spec.imageContentSources`:
+   - `recordMirrorRolloutBaselines` persists `BaselineRolloutConfig`, `BaselineMirrorHash`, and `ConfigRollout=true` before the HostedCluster write. Held `UpdatingConfig=True` conditions alone neither establish nor discharge this proof.
 4. **Actuation step (when group active, `startAt` open, concurrency available, and `guestGate(WorkerGuard)` passes)**:
-   - Determine whether actuation mutates rollout-hash-producing config (`configSpecDiffers` on `spec.config`, or `pendingHCConfigRollout`):
-     - If `configSpecDiffers` (where new `spec.config` differs from live `spec.config`) or `pendingHCConfigRollout`: record `baselineRolloutConfig = np.Annotations["hypershift.openshift.io/nodePoolCurrentRolloutConfig"]` (falling back to `np.Annotations[workerLockRolloutConfig]`) and set `ConfigRollout = true` on `hcuStatuses[idx]`.
-     - If only `tuningConfig` changed (which may be a sysctl-only `Tuned` that does **not** alter `RolloutHashWithoutVersion()`): set `ConfigRollout = true` for status visibility, **do not** set `BaselineRolloutConfig` (rely on `np.Generation` bump + `ValidTuningConfig=True` + `UpdatingConfig=False` + `performance.operator.openshift.io/*` checks at the new `observedGeneration`).
+   - If `spec.config` or `spec.tuningConfig` references change, set `ConfigRollout=true`, but do **not** establish a new `BaselineRolloutConfig`. Identical-payload snapshot adoption and sysctl-only `Tuned` changes may leave the rendered rollout hash unchanged; require fresh HyperShift and CAPI completion for the new generation instead.
+   - Preserve an existing mirror `BaselineRolloutConfig` and `ConfigRollout=true` across source edits, queued replans, and source reverts. Only verified mirror completion or a verified mirror-plan revert may discharge that requirement.
+   - Persist write-ahead `Phase = "Upgrading"` and `ConfigRollout` (preserving `BaselineRolloutConfig` and `BaselineMirrorHash`) via `r.persistUpgradeStatus(ctx, hcu)` *before* delegating the `NodePool` write so an interrupted post-write status update never misclassifies HUC's own rollout as `externalWork`.
    - Mutate `np.object` in memory:
      - Set `spec.release.image = targetReleaseImage`.
      - If `desiredConfig != nil`: set `spec.config` (or `RemoveNestedField` when `len(*desiredConfig) == 0`).
@@ -433,24 +426,24 @@ Every edge case below **must** have explicit automated test coverage (unit and/o
 
 | # | Edge Case | Failure Mode Without Guard | Required Guard | Verification Test |
 | :--- | :--- | :--- | :--- | :--- |
-| **EC-1** | **Day-1 GitOps Cluster Bootstrap** (`HC` + `NPs` + immutable `CMs` + `HCU` created together while `HC` has empty `status.version.history`) | HUC locks `NodePool`s mid-install, mutates `HC`, or stalls in `PendingSchedule` after install finishes. | Stay in `Phase: Installing` with zero `HC`/`NP` mutations; transition `Installing` $\rightarrow$ `PreflightChecks`; adopt matching release + `imageContentSources` + `config`/`tuningConfig` straight into `Completed` with zero worker locks and zero node rollouts. | `TestDay1BootstrapWithConfigsAndIDMS` (`envtest` + flow harness): assert `f.c.writes` makes 0 `HC`/`NP` spec writes from `Installing` $\rightarrow$ `Completed`. |
-| **EC-2** | **Kustomize Hash Rotation + ArgoCD `prune: true` Mid-Rollout** (`cm-v1` $\rightarrow$ `cm-v2` merged Day 0; ArgoCD calls `DELETE cm-v1` immediately while Group 2 waits until Day 2) | `cm-v1` is deleted from etcd; HyperShift `getUserConfigs` fails on Group 2 (`ValidMachineConfig=False`); autoscaler/token refresh breaks. | HUC attaches `upgrade.huc.0xshift.dev/in-use-<hex16>` to `cm-v1` & `cm-v2` before/during adoption; `DELETE cm-v1` sets `deletionTimestamp` but etcd retains `cm-v1`; HyperShift keeps reading `cm-v1`; HUC removes finalizer only after Group 2 completes rollout to `cm-v2`, allowing `cm-v1` GC. | `TestConfigMapInUseFinalizerSurvivesEarlyDelete` (`envtest`, real API server GC/deletionTimestamp): call `k8sClient.Delete(cmV1)` during Group 1 rollout; verify `cmV1` persists until Group 2 finishes, then disappears (`IsNotFound`). |
-| **EC-3** | **Shared `ConfigMap` Across Two `HostedCluster`s in `clusters` Namespace** (`cluster-a` and `cluster-b` both use `shared-mc-v1`; `cluster-a` finishes `shared-mc-v2` while `cluster-b` is still scheduled/paused on `shared-mc-v1`) | `cluster-a` removes a shared finalizer string, deleting `shared-mc-v1` underneath `cluster-b`. | Per-HCU finalizer `upgrade.huc.0xshift.dev/in-use-<sha256(ns/name)[:16]>`. `cluster-a` removes only its own finalizer; `cluster-b`'s finalizer keeps `shared-mc-v1` alive until `cluster-b` also completes. | `TestSharedConfigMapAcrossTwoClusters` (`envtest`): delete `shared-mc-v1`, complete `cluster-a`, assert `shared-mc-v1` still exists with `cluster-b`'s finalizer, complete `cluster-b`, assert `shared-mc-v1` garbage-collected. |
-| **EC-4** | **`HostedClusterUpgrade` Deleted Mid-Config-Rollout** (while holding both `NodePool` worker locks and `ConfigMap` finalizers, including on an outgoing `cm-v1` no longer in `hcu.Spec`) | `cm-v1` is stranded forever in `Terminating` state because `hcu.Spec` only lists `cm-v2` and HUC lacks `configmaps: list`. | `hcu.Status.ProtectedConfigMaps` persisted before attaching finalizers; HCU deletion handler removes `in-use-<hex16>` from union of `status.protectedConfigMaps` + `hcu.Spec` + live `NodePool` refs before removing `worker-locks`. | `TestDeletionReleasesAllProtectedConfigMaps` (unit + `envtest`): step `v1` $\rightarrow$ `v2` $\rightarrow$ `v3` mid-rollout, delete `cm-v1` and `hcu`, assert `cm-v1` is garbage-collected and `NodePool` original pause restored. |
-| **EC-5** | **Mutable or Missing `ConfigMap` Referenced** (`immutable` unset/`false`, missing `data["config"]`/`data["tuning"]`, invalid YAML, or unsupported `ImageTagMirrorSet` GVK) | User edits `.data` in-place later, triggering uncoordinated fleet-wide HyperShift rollouts; or HyperShift stalls on `ValidMachineConfig=False`. | Webhook rejects `CREATE`/`UPDATE` and `validateUpgradePlan` blocks in controller before any mutation (`Phase: Blocked`). | `TestConfigValidationRejectsMutableMissingAndITMS` (webhook + controller unit tests). |
-| **EC-6** | **CPO Core-Config Asynchronous Materialization Race on `HostedCluster.spec.imageContentSources`** (`HC` updated, CPO has not yet written `<hc_ns>-<hc_name>/ignition-config-image-content-sources`) | HUC transitions to `UpgradingNodePools`, unpauses Group 1 while `UpdatingConfig` is still `False`, marks Group 1 `Completed` prematurely, unpauses Groups 2..N, and CPO write blasts all groups at once. | `VerifyingControlPlane` blocks until `ignition-config-image-content-sources` exists with matching decoded IDMS mirrors (or `IsNotFound` when clearing mirrors to `[]`), **plus** `BaselineRolloutConfig` requires `nodePoolCurrentRolloutConfig` to advance on unpaused pools. | `TestIDMSRolloutWaitsForCPOCoreConfigMapMaterialization` & `TestIDMSClearingWaitsForCPOCoreConfigMapDeletion` (unit/flow tests). |
+| **EC-1** | **Day-1 GitOps Cluster Bootstrap** (`HC` + `NPs` + source `CMs` + `HCU` created together while `HC` has empty `status.version.history`) | HUC locks `NodePool`s mid-install, mutates `HC`, or stalls in `PendingSchedule` after install finishes. | Stay in `Phase: Installing` with zero `HC`/`NP`/snapshot mutations; transition `Installing` $\rightarrow$ `PreflightChecks`; materialize `<base>-huc-<10hex>` snapshots with identical payload bytes and align `NodePool`s into `Completed` with zero node drains/reboots. | `TestDay1BootstrapWithConfigs` (`flow_config_test.go`): assert zero `HC`/`NP`/snapshot writes during `Installing` and sequential convergence to `Completed`. |
+| **EC-2** | **In-Place Mutable Source `ConfigMap` Edit Mid-Rollout** (`corp-mc` edited in place in Git on Day 0 while Group 1 rolls out and Group 2 waits until Day 2) | Editing a directly referenced `ConfigMap` triggers immediate uncoordinated HyperShift drains across all AZ `NodePool`s; or pruning an old `ConfigMap` breaks waiting groups. | Live `NodePool`s reference only HUC's `<base>-huc-<10hex>` `immutable: true` snapshots (`status.managedConfigMaps`). Group 2 keeps its existing `<base>-huc-<old10hex>` snapshot untouched while waiting; HUC deletes `<base>-huc-<old10hex>` only after Group 2 converges on `<base>-huc-<new10hex>`. | `TestSameVersionConfigRolloutSequentialAndSnapshotsCleanup` & `TestMidFlightInPlaceSourceConfigMapEditAcrossGroupsDoesNotDeadlock` (`flow_config_test.go`, `upgrade_events_envtest_test.go`). |
+| **EC-3** | **Shared Source `ConfigMap` Across Two `HostedCluster`s in `clusters` Namespace** (`cluster-a` and `cluster-b` both reference `clusters/shared-mc`; `cluster-a` finishes rolling out an update while `cluster-b` is still scheduled/paused) | `cluster-a` garbage-collects a shared snapshot `ConfigMap` still referenced by `cluster-b`'s `NodePool`s. | `SnapshotConfigMapName` hashes `clusterName` + `sourceName` + role + `contentDigest` (`<base>-huc-<10hex>`) and sets `upgrade.huc.0xshift.dev/owner=<ns>/<name>`. `cluster-a` and `cluster-b` own disjoint snapshot `ConfigMap`s. | `TestSharedSourceConfigMapMultiClusterSnapshotIsolation` (`config_protection_test.go`). |
+| **EC-4** | **`HostedClusterUpgrade` Deleted Mid-Config-Rollout or At Rest** (while unused superseded/unapplied snapshots and active `NodePool`-referenced snapshots both exist in `status.managedConfigMaps`) | Deleting all managed snapshots breaks live `NodePool`s still referencing active `<base>-huc-<10hex>` snapshots; or leaving unused snapshots leaks orphans forever. | HCU deletion handler deletes owned snapshots not referenced by any live cluster `NodePool` while leaving active snapshots referenced by live `NodePool`s intact, and restores `NodePool` pause locks before removing `worker-locks`. | `TestConfigSnapshotLifecycleAndDeletionPreservesActiveNodePoolRefs` (`plan_validation_test.go`, `flow_config_test.go`). |
+| **EC-5** | **Missing/Terminating Source `ConfigMap` or Invalid Manifest Payload** (missing `data["config"]`/`data["tuning"]`, invalid YAML, >1 `KubeletConfig` or `tuning` doc, HUC snapshot self-reference, or unsupported `ImageTagMirrorSet` GVK) | HyperShift stalls on `ValidMachineConfig=False` or `ValidTuningConfig=False` mid-rollout, or HUC garbage-collects its own spec input. | Webhook rejects `CREATE`/`UPDATE` and `ValidateUpgradePlanConfigs` blocks in controller before any mutation (`Phase: Blocked`), while accepting both mutable and immutable non-terminating source `ConfigMap`s and rejecting `upgrade.huc.0xshift.dev/managed-config-snapshot=true`. | `TestMutableSourceConfigMapsAndSnapshotConfigMapNaming` & webhook/plan validation tests (`config_validation_test.go`, `hostedclusterupgrade_webhook_test.go`, `plan_validation_test.go`). |
+| **EC-6** | **CPO Core-Config Asynchronous Materialization Race on `HostedCluster.spec.imageContentSources`** (`HC` updated, CPO has not yet written `<hc_ns>-<hc_name>/ignition-config-40-image-content-source`) | HUC transitions to `UpgradingNodePools`, unpauses Group 1 while `UpdatingConfig` is still `False`, marks Group 1 `Completed` prematurely, unpauses Groups 2..N, and CPO write blasts all groups at once. | `VerifyingControlPlane` blocks until `ignition-config-40-image-content-source` exists with matching decoded IDMS mirrors (or `IsNotFound` when clearing mirrors to `[]`), **plus** `BaselineRolloutConfig` requires `nodePoolCurrentRolloutConfig` to advance on unpaused pools. | `TestIDMSRolloutWaitsForCPOCoreConfigMapMaterialization` (`mirror_rollout_test.go`). |
 | **EC-7** | **Paused `NodePool` Condition Flips While Holding Cluster-Wide IDMS Change** (Groups 2..N are locked with `pausedUntil: "true"`; HyperShift sets `UpdatingConfig=True`, `ValidGeneratedPayload=False`, `ReachedIgnitionEndpoint=False`) | `reconcileNodePools` misclassifies Groups 2..N as `externalWork` (`Blocked: Externally started rollout`) instead of `WaitingForGroup` / `Scheduled`. | `assessWorkerQuiescence` masks held `UpdatingConfig=True` when `workerLockConfig == nodePoolCurrentConfigVersion` and does not require `ValidGeneratedPayload=True` while `pausedUntil == "true"`. | `TestHeldIDMSPendingConfigOnWaitingGroupsDoesNotBlockActiveGroup` (unit test extending `worker_quiescence_test.go`). |
 | **EC-8** | **Sysctl-Only `Tuned` Update vs `PerformanceProfile` Boot Update (`tuningConfig`)** (`tuned-v1` $\rightarrow$ `tuned-v2` changes only sysctls so `nodePoolCurrentRolloutConfig` never changes; vs `PerformanceProfile` where NTO emits `nto-generated-machine-config` asynchronously) | Requiring `BaselineRolloutConfig` change hangs sysctl-only `Tuned` forever; ignoring `performance.operator.openshift.io/Progressing` completes `PerformanceProfile` before NTO generates the `MachineConfig`. | Do not set `BaselineRolloutConfig` when only `tuningConfig` changes; require `ValidTuningConfig=True` & `UpdatingConfig=False` at `observedGeneration >= np.Generation` and block while `performance.operator.openshift.io/Progressing == "True"` or `Degraded == "True"`. | `TestTuningConfigSysctlOnlyCompletesWithoutHashChange` & `TestTuningConfigPerformanceProfileWaitsForNTOProgressing` (unit tests). |
 | **EC-9** | **CAPI v1.14+ `Replace` Pool Reporting `status.v1beta2.upToDateReplicas == 0`** | `Replace` pool stalls forever at 99% despite new `MachineSet` being 100% `Available` and old `MachineSet` scaled to `0`. | Remove `v1beta2.upToDateReplicas` requirement; verify `MachineDeploymentComplete` via child `MachineSet` revisions (`currentRevision` `availableReplicas == desired`, old revisions `replicas == 0`). | `TestReplaceAssessmentSucceedsWithZeroV1Beta2UpToDateReplicas` & `TestReplaceAssessmentBlocksWhileOldMachineSetHasReplicas` (unit tests in `worker_assessment_test.go`). |
 | **EC-10** | **Same-Version Config Rollout Node Progress (`Nodes.Updated` & `hypershift_upgrade_nodepool_rollout_ratio`)** (`4.20.3` $\rightarrow$ `4.20.3` with new `KubeletConfig`) | `GetNodePoolNodeCounts` sees all old nodes on `4.20.3` and reports `Nodes-Updated: 6/6` (`rollout_ratio = 1.0`) while `0/6` nodes have the new `KubeletConfig`. | When `ConfigRollout == true`, derive `updated`/`ready` from `currentRevision` `MachineSet` (for `Replace`) and `nodePoolUpgradeInProgressTrue` `Upgraded: N` annotation (for `InPlace`). | `TestConfigOnlyRolloutNodeCountsAndMetrics` (`Replace` 0$\rightarrow$1$\rightarrow$2$\rightarrow$3 and `InPlace` `Upgraded: 1`$\rightarrow$`2`$\rightarrow$`3` assertions on status & Prometheus gauge). |
 | **EC-11** | **`InPlace` MCD Node Degradation** (bad `MachineConfig`/`KubeletConfig` causes MCD `state=Degraded`; HCCO sets `nodePoolUpgradeInProgressFalse` and HyperShift flips `UpdatingConfig=False, Reason=InplaceUpgradeFailed`) | `UpdatingConfig=False` + `Ready=True` looks superficially healthy, or pool sits in `Upgrading` with a generic message instead of surfacing the degraded node & MCD reason. | `assessWorker` checks `nodePoolUpgradeInProgressFalse` and `Reason == InplaceUpgradeFailed`, surfacing exact node + MCD error in `NodePoolStatuses[].Blockers` and `nodeBlockersSummary`. | `TestInPlaceConfigDegradedSurfacesMCDReason` (unit test). |
 | **EC-12** | **Combined OCP Release Upgrade + NodeConfig + IDMS Update in One Spec** (including EUS 2-minor path `4.20` $\rightarrow$ `4.21` $\rightarrow$ `4.22` + new `KubeletConfig` + new `imageContentSources`) | Workers reboot twice (once for version, once for config), or workers receive `4.22`-only `KubeletConfig` prematurely during `4.21` intermediate CP hop. | Workers stay locked during `4.21` intermediate and `4.22` target CP hops; `reconcileNodePools` writes `targetReleaseImage` + `config` + `tuningConfig` + unpause in **one** atomic `NodePool` `Update`, executing a single worker rollout per pool. | `TestCombinedEUSReleaseIDMSAndNodeConfigSingleWorkerRollout` (flow test verifying exactly 1 worker actuation write per pool). |
-| **EC-13** | **Repeated Same-Version Config Updates (`Completed` $\rightarrow$ `v2` $\rightarrow$ `Completed` $\rightarrow$ `v3`)** | Because `TargetReleaseImage` never changed (`4.21.0` throughout), lines 475–491 leave `Phase: Completed` and ignore `v2` and `v3`. | `CompletedPlanHash` tracks release + IDMS + per-pool config/tuning refs + `ConfigMap` UIDs/data hashes; mismatch cleanly resets `Completed` $\rightarrow$ `PreflightChecks` and updates `ObservedGeneration`. | `TestConsecutiveSameVersionConfigRolloutsAndArgoCDHealth` (flow test + `argocd_health_test.go` Lua evaluation checking `Progressing` $\rightarrow$ `Healthy` across Day-2 generation bumps). |
+| **EC-13** | **Repeated Same-Version Config Updates (`Completed` $\rightarrow$ `v2` $\rightarrow$ `Completed` $\rightarrow$ `v3`, including in-place source `ConfigMap` edits)** | Because `TargetReleaseImage` and source `ConfigMap` name never changed (`4.21.0` and `corp-kubelet` throughout), `Phase: Completed` ignores in-place payload edits. | `OnlyMetadata` `ConfigMap` watch enqueues `HCU`, and `CompletedPlanHash` tracks release + IDMS + source `ConfigMap` names + `ConfigMapContentDigest`; mismatch resets `Completed` $\rightarrow$ `PreflightChecks`, materializes the new snapshot, rolls out sequentially, and GCs old snapshots. | `TestConsecutiveSameVersionConfigRolloutsAndArgoCDHealth` (flow test + `argocd_health_test.go` Lua evaluation checking `Progressing` $\rightarrow$ `Healthy`). |
 | **EC-14** | **Heterogeneous Pools in Same Schedule Group** (`infra-a` and `infra-b` share `group: infra` and `startAt`, `infra-a` needs `[common-mc, kubelet-highmem]` while `infra-b` needs `[common-mc]`) | Group-only config would overwrite `infra-a`'s specialized `KubeletConfig` or force splitting coupled pools into separate sequential groups. | `spec.nodePoolConfigs` overrides `config`/`tuningConfig` for `infra-a` while `infra-b` inherits `nodePoolGroups[infra].config`, respecting shared `maxParallelNodePools`. | `TestGroupConfigWithPerNodePoolOverride` (unit test). |
 | **EC-15** | **Brownfield Onboarding (`nil` Unmanaged vs `[]` Explicit Clear)** | Setting `config: nil` accidentally wipes existing `NodePool.spec.config` on brownfield clusters; or user has no way to remove the last `ConfigMap` / `imageContentSources`. | `nil` pointer leaves live `spec.config`/`tuningConfig`/`imageContentSources` untouched; explicit empty slice `config: []` / `imageContentSources: []` removes the field on schedule. | `TestUnmanagedNilPreservesExistingConfigAndEmptySliceClears` (unit test). |
-| **EC-16** | **Coordinator Pause (`spec.pausedUntil`) & Independent User NodePool Pause** | Coordinator mutates `ConfigMap` finalizers, `HostedCluster.spec.imageContentSources`, or `NodePool.spec.config` while `hcu.Spec.PausedUntil` is active; or overwrites an SRE's manual `NodePool.spec.pausedUntil: "true"`. | Coordinator `Paused` mode performs zero `HC`/`NP`/`ConfigMap` mutations while retaining existing locks/finalizers; resuming restores `PhaseBeforePause` without restarting active pool timers; user-paused `NodePool` blocks its group without overwriting user pause. | `TestPauseResumeDuringConfigRollout` (extending `pause_regression_test.go`). |
+| **EC-16** | **Coordinator Pause (`spec.pausedUntil`) & Independent User NodePool Pause** | Coordinator creates/deletes snapshot `ConfigMap`s, mutates `HostedCluster.spec.imageContentSources`, or mutates `NodePool.spec.config` while `hcu.Spec.PausedUntil` is active; or overwrites an SRE's manual `NodePool.spec.pausedUntil: "true"`. | Coordinator `Paused` mode performs zero `HC`/`NP`/snapshot `ConfigMap` mutations while retaining existing locks and snapshots; resuming restores `PhaseBeforePause` without restarting active pool timers; user-paused `NodePool` blocks its group without overwriting user pause. | `TestPauseResumeDuringConfigRollout` (extending `pause_regression_test.go`). |
 | **EC-17** | **Guest Cluster / Virtualization Health Gate During Config Rollout** (`machine-config` CO degraded, or OpenShift Virtualization has `outdatedVirtualMachineInstanceWorkloads > 0` or non-migratable VMI drain block) | HUC rolls out config onto subsequent `NodePool` groups while guest operators are degraded or VMs are stuck draining. | `WorkerEntry`, `WorkerGuard` (before each pool actuation), and `FinalUpgradeVerification` run identically for config rollouts; CAPI Machine drains & HCCO `InPlace` drain logs populate `drains` and `drainDiagnostics`. | `TestGuestAndCNVGatesBlockConfigRollout` (extending `guest_flow_test.go` / `virtualization_flow_test.go`). |
-| **EC-18** | **Zero-Informer Cache Boundary Enforcement** | Accidental `r.Client.List` or unstructured `ConfigMap` read triggers a cluster-wide `ConfigMap` informer startup failure in restricted RBAC deployments. | `DisableFor: [&corev1.ConfigMap{}]` in `cmd/main.go`; typed `&corev1.ConfigMap{}` `Get`/`Patch` only; RBAC limited to `get;update;patch`. | `TestConfigMapOperationsNeverListOrWatch` (interceptor test in `cache_routing_test.go` + `rbac_config_test.go` verb check). |
+| **EC-18** | **Uncached Full-Payload `ConfigMap` Boundary & Least-Privilege RBAC** | Full `ConfigMap` `.data` payloads cached cluster-wide bloat controller memory, or `update`/`patch` RBAC allows mutating user `ConfigMap`s. | `DisableFor: [&corev1.ConfigMap{}]` in `cmd/main.go` + `builder.OnlyMetadata` `ConfigMap` watch; RBAC set to `get;list;watch;create;delete` (no `update` or `patch`). | `TestConfigMapCacheAndRBACBoundary` (`cache_routing_test.go` + `rbac_config_test.go` verb check). |
 
 ---
 
@@ -466,13 +459,13 @@ Implementers should land this work in **four self-contained, test-verified slice
   3. Add `InPlace` `nodePoolUpgradeInProgressFalse` / `InplaceUpgradeFailed` blocker extraction, `ValidMachineConfig` / `ValidTuningConfig` / `performance.operator.openshift.io/*` condition checks, and `nodePoolTargetRolloutConfig` / `nodePoolInProgressRolloutConfig` verification.
 - **Covers:** EC-8 (assessment part), EC-9, EC-11.
 
-### Phase 2: API Schema, Validation Gates & Uncached `ConfigMap` Finalizer Lifecycle
-- **Files:** `api/v1alpha1/hostedclusterupgrade_types.go`, `api/v1alpha1/helpers.go`, `api/v1alpha1/hostedclusterupgrade_webhook.go`, `internal/controller/config_validation.go` (new), `internal/controller/config_protection.go` (new), `internal/controller/plan_validation.go`, `cmd/main.go`, `config/rbac/role.yaml`, plus `*_test.go`.
+### Phase 2: API Schema, Validation Gates & HUC-Managed Snapshot `ConfigMap` Lifecycle
+- **Files:** `api/v1alpha1/hostedclusterupgrade_types.go`, `api/v1alpha1/helpers.go`, `api/v1alpha1/config_validation.go`, `api/v1alpha1/hostedclusterupgrade_webhook.go`, `internal/controller/config_protection.go`, `internal/controller/event_routing.go`, `internal/controller/plan_validation.go`, `cmd/main.go`, `config/rbac/role.yaml`, plus `*_test.go`.
 - **Changes:**
-  1. Add CRD spec/status fields (`ImageContentSource`, `ControlPlane.ImageContentSources`, `NodePoolGroupSpec.Config`/`TuningConfig`, `NodePoolConfigs`, `CompletedPlanHash`, `ProtectedConfigMaps`, `BaselineRolloutConfig`, `ConfigRollout`) and run `make manifests generate`.
-  2. Configure `DisableFor: []client.Object{&corev1.ConfigMap{}}` in `cmd/main.go` and `configmaps` `verbs=get;update;patch` RBAC marker.
-  3. Implement webhook + controller `ConfigMap` immutability, payload key/YAML GVK validation, `nodePoolConfigs[].name` membership validation, and `computePlanHash`.
-  4. Implement `configInUseFinalizer` attach/release protocol and `HCU` deletion cleanup.
+  1. Add CRD spec/status fields (`ImageContentSource`, `ControlPlane.ImageContentSources`, `NodePoolGroupSpec.Config`/`TuningConfig`, `NodePoolConfigs`, `CompletedPlanHash`, `ManagedConfigMaps`, `BaselineRolloutConfig`, `BaselineMirrorHash`, `ConfigRollout`) and run `make manifests generate`.
+  2. Configure `DisableFor: []client.Object{&corev1.ConfigMap{}}` in `cmd/main.go`, register `builder.OnlyMetadata` `&metav1.PartialObjectMetadata` (`v1/ConfigMap`) watch with `sourceConfigMapPredicate` in `SetupWithManager`, and set `configmaps` `verbs=get;list;watch;create;delete` RBAC marker.
+  3. Implement webhook + controller source `ConfigMap` payload/GVK validation (accepting both mutable and immutable source `ConfigMap`s), `nodePoolConfigs[].name` membership validation, `SnapshotConfigMapName`, `ResolveNodePoolSnapshotConfig`, and `ComputePlanHash`.
+  4. Implement write-ahead `status.managedConfigMaps` snapshot materialization (`<base>-huc-<10hex>`, `immutable: true`) and automatic garbage collection on `Completed` and `HCU` deletion.
 - **Covers:** EC-2, EC-3, EC-4, EC-5, EC-14, EC-15, EC-18.
 
 ### Phase 3: Per-NodePool Config & Tuning Rollout Orchestration + Bootstrapping
@@ -487,5 +480,5 @@ Implementers should land this work in **four self-contained, test-verified slice
 - **Changes:**
   1. Implement `hcImageContentSourcesMatch`, pre-mutation worker locking, `HostedCluster.spec.imageContentSources` update in `PhaseUpgradingControlPlane`, and `verifyCPOImageContentSourcesConfigMap` gate in `PhaseVerifyingControlPlane`.
   2. Add sample manifest(s) in `internal/controller/testdata/samples/` exercising config + IDMS rollout and verify `TestHostedClusterUpgradeSamples` and `TestArgoCDHealthCheckEdgeCases` pass.
-  3. Update `docs/crd.md`, `docs/gitops.md` (ArgoCD `ignoreDifferences` for `/spec/config`, `/spec/tuningConfig`, `/spec/imageContentSources`; Kustomize `immutable: true` + `Prune=false` best practices; single-source Day-1/Day-$N$ templating), `docs/worker-assessment.md`, and `docs/user-guide.md`.
+  3. Update `docs/crd.md`, `docs/gitops.md` (ArgoCD `ignoreDifferences` for `/spec/config`, `/spec/tuningConfig`, `/spec/imageContentSources`; static mutable `ConfigMap`s in Git with HUC-managed snapshots and automatic GC; zero-step brownfield adoption), `docs/worker-assessment.md`, and `docs/user-guide.md`.
 - **Covers:** EC-6, EC-7, EC-12, plus full `make test` suite (`envtest`, webhook suite, Grafana JSON validation, ArgoCD Lua sandbox tests).

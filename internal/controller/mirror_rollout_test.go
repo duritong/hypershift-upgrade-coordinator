@@ -201,25 +201,48 @@ func TestLegacyCompletedConfigPlanIsApplied(t *testing.T) {
 	hcu.Spec.TargetReleaseImage = regressionImage("4.20.0")
 	f.publish(hcu)
 	f.until(upgradev1alpha1.PhaseCompleted)
+
+	immutable := true
+	outgoingSnap := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "example-outgoing-huc-0000000000",
+			Namespace:   "clusters",
+			Labels:      map[string]string{configSnapshotLabel: "true"},
+			Annotations: map[string]string{configSnapshotOwnerAnnotation: "clusters/example", configSnapshotSourceAnnotation: "outgoing"},
+		},
+		Immutable: &immutable,
+		Data:      map[string]string{"config": validKubeletPayload("outgoing", "200Mi")},
+	}
+	createCM(f, outgoingSnap)
+
 	hcu = f.hcu()
 	hcu.Status.CompletedPlanHash = ""
-	hcu.Status.ProtectedConfigMaps = []string{"outgoing"}
-	cm := testImmutableConfigMap("desired", "clusters", "config", validKubeletPayload("desired", "300Mi"))
+	hcu.Status.ManagedConfigMaps = []string{outgoingSnap.Name}
+	cm := testMutableConfigMap("desired", "clusters", "config", validKubeletPayload("desired", "300Mi"))
 	createCM(f, cm)
+	wantSnap := snapshotName("example", cm, false)
 	hcu.Spec.NodePoolGroups = []upgradev1alpha1.NodePoolGroupSpec{{Name: "default", Config: &[]corev1.LocalObjectReference{{Name: "desired"}}}}
 	f.publish(hcu)
 	f.step()
-	if f.hcu().Status.Phase != upgradev1alpha1.PhasePreflightChecks || len(f.hcu().Status.ProtectedConfigMaps) != 2 {
+	if f.hcu().Status.Phase != upgradev1alpha1.PhasePreflightChecks || len(f.hcu().Status.ManagedConfigMaps) != 1 {
 		t.Fatalf("legacy plan was certified or inventory lost: %+v", f.hcu().Status)
 	}
 	f.until(upgradev1alpha1.PhaseUpgradingNodePools)
+	if len(f.hcu().Status.ManagedConfigMaps) != 2 {
+		t.Fatalf("expected outgoing and new snapshot in inventory during rollout, got: %v", f.hcu().Status.ManagedConfigMaps)
+	}
 	f.step()
 	refs := extractLocalRefs(f.object("NodePool", "pool-0"), "spec", "config")
-	if len(refs) != 1 || refs[0].Name != "desired" {
-		t.Fatalf("legacy plan not applied: %v", refs)
+	if len(refs) != 1 || refs[0].Name != wantSnap {
+		t.Fatalf("legacy plan not applied with snapshot %q: %v", wantSnap, refs)
 	}
 	completeConfigWorker(f, "pool-0", "new-config")
 	f.until(upgradev1alpha1.PhaseCompleted)
+	if inv := f.hcu().Status.ManagedConfigMaps; len(inv) != 1 || inv[0] != wantSnap {
+		t.Fatalf("outgoing snapshot was not garbage-collected on completion: %v", inv)
+	}
+	assertSnapshotExists(t, f.c, "clusters", outgoingSnap.Name, "clusters/example", "outgoing", false)
+	assertSnapshotExists(t, f.c, "clusters", wantSnap, "clusters/example", "desired", true)
 }
 
 func TestUserPausedPoolDoesNotStarveConfigRolloutConcurrency(t *testing.T) {

@@ -299,6 +299,7 @@ func (r *HostedClusterUpgradeReconciler) reconcileWorkerQuiescenceGate(ctx conte
 	var firstSummary, firstTerminalSummary string
 	nonQuiescentCount := 0
 	statuses := make([]upgradev1alpha1.NodePoolUpgradeStatus, 0, len(pools.Items))
+	cmDigests, digestErr := r.specPlanDigests(ctx, hcu)
 
 	for i := range pools.Items {
 		np := &pools.Items[i]
@@ -373,11 +374,8 @@ func (r *HostedClusterUpgradeReconciler) reconcileWorkerQuiescenceGate(ctx conte
 		if err != nil {
 			return false, false, "", err
 		}
-		planAssess, planErr := r.assessWorkerForPlan(ctx, hcu, np)
-		nodes := upgradev1alpha1.NodeStatusSummary{Total: q.total, Updated: q.updated, Ready: q.ready}
-		if planErr == nil {
-			nodes = upgradev1alpha1.NodeStatusSummary{Total: planAssess.total, Updated: planAssess.updated, Ready: planAssess.ready}
-		}
+		planAssess, planErr := r.assessWorkerForPlan(ctx, hcu, np, cmDigests, digestErr)
+		nodes := upgradev1alpha1.NodeStatusSummary{Total: planAssess.total, Updated: planAssess.updated, Ready: planAssess.ready}
 		planComplete := planErr == nil && planAssess.complete
 		totalSum += nodes.Total
 		updatedSum += nodes.Updated
@@ -619,13 +617,18 @@ func withActivityDetail(base, detail string) string {
 
 // assessWorkerForPlan adds configuration intent to the underlying quiescence
 // proof. A same-version rollout cannot be proven by release counts alone.
-func (r *HostedClusterUpgradeReconciler) assessWorkerForPlan(ctx context.Context, hcu *upgradev1alpha1.HostedClusterUpgrade, np *unstructured.Unstructured) (workerAssessment, error) {
+func (r *HostedClusterUpgradeReconciler) assessWorkerForPlan(ctx context.Context, hcu *upgradev1alpha1.HostedClusterUpgrade, np *unstructured.Unstructured, cmDigests map[string]string, digestErr error) (workerAssessment, error) {
 	a, err := r.assessWorker(ctx, np, hcu.Name, hcu.Spec.TargetReleaseImage)
 	if err != nil {
+		a.complete, a.updated = false, 0
 		return a, err
 	}
-	config, tuning := upgradev1alpha1.ResolveNodePoolDesiredConfig(hcu.Spec, nodePoolGroupName(np), np.GetName())
-	if npConfigNeedsUpdate(np, config, tuning) {
+	if digestErr != nil {
+		a.complete, a.updated = false, 0
+		return a, digestErr
+	}
+	config, tuning, complete := upgradev1alpha1.ResolveNodePoolSnapshotConfig(hcu.Name, hcu.Spec, nodePoolGroupName(np), np.GetName(), cmDigests)
+	if !complete || npConfigNeedsUpdate(np, config, tuning) {
 		if a.complete {
 			a.reason = "Waiting for desired NodePool configuration references"
 		}
