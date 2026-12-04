@@ -572,4 +572,27 @@ func TestMutableSourceConfigMapsAndSnapshotConfigMapNaming(t *testing.T) {
 	if okMissing || missingCfg == nil || (*missingCfg)[0].Name != "" {
 		t.Fatalf("missing source digest must mark complete=false with empty sentinel: ok=%v cfg=%v", okMissing, missingCfg)
 	}
+
+	// ComputePlanHash certifies the converged target state and must not change when an
+	// unused or already-passed spec.intermediateReleaseImage is added or cleared.
+	specA := HostedClusterUpgradeSpec{
+		TargetReleaseImage:       "quay.io/ocp:4.22.22-x86_64@sha256:" + strings.Repeat("2", 64),
+		IntermediateReleaseImage: "quay.io/ocp:4.21.42-x86_64@sha256:" + strings.Repeat("1", 64),
+		NodePoolGroups:           spec.NodePoolGroups,
+	}
+	specB := specA
+	specB.IntermediateReleaseImage = ""
+	if ComputePlanHash(specA, map[string]string{"workers-kubelet": digest}) != ComputePlanHash(specB, map[string]string{"workers-kubelet": digest}) {
+		t.Fatal("ComputePlanHash must ignore transient spec.intermediateReleaseImage")
+	}
+	for _, cur := range []string{
+		"quay.io/ocp:4.22.10-x86_64@sha256:" + strings.Repeat("a", 64),
+		"quay.io/ocp:4.21.42-x86_64@sha256:" + strings.Repeat("1", 64),
+		"quay.io/ocp:4.21.50-x86_64@sha256:" + strings.Repeat("b", 64),
+		specA.TargetReleaseImage,
+	} {
+		if err := ValidateUpgradePath(cur, specA.TargetReleaseImage, specA.IntermediateReleaseImage, false); err != nil {
+			t.Fatalf("ValidateUpgradePath(%q -> %q via %q) failed: %v", cur, specA.TargetReleaseImage, specA.IntermediateReleaseImage, err)
+		}
+	}
 }

@@ -153,20 +153,25 @@ func TestReleaseValidationActualPayloadMismatch(t *testing.T) {
 }
 
 func TestReleaseValidationIntermediateAndPullSecret(t *testing.T) {
-	for _, scenario := range []string{"both needed", "already at intermediate", "already at target", "intermediate version mismatch", "intermediate architecture mismatch", "different hop architectures"} {
+	for _, scenario := range []string{"both needed", "already at intermediate", "already at target", "installing digest-only status at target", "intermediate version mismatch", "intermediate architecture mismatch", "different hop architectures"} {
 		t.Run(scenario, func(t *testing.T) {
 			hcu := regressionHCU(upgradev1alpha1.PhasePendingSchedule)
 			hcu.Spec.IntermediateReleaseImage, hcu.Spec.TargetReleaseImage = regressionImage("4.21.0"), regressionImage("4.22.0")
 			current := "4.20.0"
 			if scenario == "already at intermediate" {
 				current = "4.21.0"
-			} else if scenario == "already at target" {
+			} else if scenario == "already at target" || scenario == "installing digest-only status at target" {
 				current = "4.22.0"
 			}
 			if scenario == "different hop architectures" {
 				hcu.Spec.IntermediateReleaseImage = strings.Replace(hcu.Spec.IntermediateReleaseImage, "-x86_64@", "-aarch64@", 1)
 			}
 			hc := regressionHC(current)
+			if scenario == "installing digest-only status at target" {
+				_, digest, _ := strings.Cut(regressionImage("4.22.0"), "@")
+				unstructured.RemoveNestedField(hc.Object, "status", "version", "history")
+				_ = unstructured.SetNestedMap(hc.Object, map[string]interface{}{"image": "quay.io/ocp@" + digest}, "status", "version", "desired")
+			}
 			_ = unstructured.SetNestedMap(hc.Object, map[string]interface{}{"name": "hc-credentials"}, "spec", "pullSecret")
 			secretBytes := []byte(`{"auths":{"registry.invalid":{"username":"user","password":"password"}}}`)
 			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "clusters", Name: "hc-credentials"}, Data: map[string][]byte{corev1.DockerConfigJsonKey: secretBytes}}

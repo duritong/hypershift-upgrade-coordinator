@@ -30,14 +30,6 @@ func guestRelease(image string) guest.Release {
 // network read, then checks its age at the action boundary. No healthy bool or
 // persisted admission is consulted as authorization.
 func (r *HostedClusterUpgradeReconciler) guestGate(ctx context.Context, hcu *upgradev1.HostedClusterUpgrade, hc *unstructured.Unstructured, expected string, policy guest.Policy) (guest.Target, error) {
-	if hcu.Spec.IntermediateReleaseImage != "" {
-		if !samePayload(expected, hcu.Spec.TargetReleaseImage) {
-			policy.HoldVirtualizationWorkloads = true
-			policy.AllowIntermediateWorkloadSkew = samePayload(expected, hcu.Spec.IntermediateReleaseImage)
-		} else if policy.Purpose == guest.WorkerEntry || policy.Purpose == guest.FinalUpgradeVerification {
-			policy.RequireRestoredWorkloads = true
-		}
-	}
 	var target guest.Target
 	var snapshot guest.Snapshot
 	var result guest.Result
@@ -64,6 +56,16 @@ func (r *HostedClusterUpgradeReconciler) guestGate(ctx context.Context, hcu *upg
 			if samePayload(image, expected) {
 				expectedRelease.Version = version
 			}
+		}
+	}
+	if r.upgradeUsesIntermediate(ctx, hcu, hc) {
+		if !samePayload(expected, hcu.Spec.TargetReleaseImage) {
+			policy.HoldVirtualizationWorkloads = true
+			intVer, intErr := upgradev1.ExtractVersion(hcu.Spec.IntermediateReleaseImage)
+			policy.AllowIntermediateWorkloadSkew = samePayload(expected, hcu.Spec.IntermediateReleaseImage) ||
+				(intErr == nil && expectedRelease.Version != "" && !upgradev1.IsUpstreamGreater(expectedRelease.Version, intVer))
+		} else if policy.Purpose == guest.WorkerEntry || policy.Purpose == guest.FinalUpgradeVerification {
+			policy.RequireRestoredWorkloads = true
 		}
 	}
 	if r.GuestAccess == nil {

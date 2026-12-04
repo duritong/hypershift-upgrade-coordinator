@@ -2,6 +2,7 @@ package controller
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	upgradev1 "github.com/duritong/hypershift-upgrade-coordinator/api/v1alpha1"
@@ -255,15 +256,225 @@ func TestVirtualizationAdoptsAlreadyReachedIntermediate(t *testing.T) {
 			f.until(upgradev1.PhaseVerifyingControlPlane)
 			f.publish(f.completeCP())
 			// Simulate fresh enrollment/recovery after another actor completed the
-			// intermediate CP: no persisted phase or historical guest admission.
+			// intermediate CP (including on a higher z-stream 4.21.5 while workers stay 4.20.0):
+			// no persisted phase or historical guest admission.
+			hc := regressionHC("4.21.5")
+			hc.SetUID("flow-cluster")
+			hc.SetGeneration(2)
+			_ = unstructured.SetNestedField(hc.Object, "a5e99fb2-0598-4b34-9081-14236b744c16", "spec", "clusterID")
+			_ = unstructured.SetNestedField(hc.Object, "guest-admin", "status", "kubeconfig", "name")
+			setHealthyHostedClusterStatus(hc, f.clock.Now())
+			f.publish(hc)
+			f.publish(readyHCP(hc))
+			cpc := readyStepCPC("4.21.5")
+			cpc.SetNamespace(WorkerControlPlaneNamespace(hc.GetNamespace(), hc.GetName()))
+			f.publish(cpc)
+			setFlowGuestRelease(f.guest, regressionImage("4.21.5"))
+
 			u := f.hcu()
 			u.Status = upgradev1.HostedClusterUpgradeStatus{}
 			f.publish(u)
+			f.maintainAccess()
 			f.virtualization("4.21.0", 3)
 			before := len(f.requests())
 			f.until(upgradev1.PhaseVerifyingControlPlane)
 			if len(f.requests()) != before+1 || f.hcu().Status.ControlPlaneStatus.TargetReleaseImage != f.hcu().Spec.TargetReleaseImage {
 				t.Fatal("adoption repeated intermediate or failed to request target")
+			}
+			if f.hcu().Status.InitialVersion != "4.20.0" {
+				t.Fatalf("InitialVersion = %q, want 4.20.0 from pre-intermediate NodePool", f.hcu().Status.InitialVersion)
+			}
+
+			// Target CP completes while CNV workload updates are still held -> WorkerEntry must block until restored.
+			f.publish(f.completeCP())
+			f.virtualization("4.22.0", 0)
+			f.step()
+			if f.hcu().Status.Phase == upgradev1.PhaseUpgradingNodePools || f.hcu().Status.GuestAssessment.Reason != "CNVWorkloadUpdatesStillHeld" {
+				t.Fatalf("expected CNVWorkloadUpdatesStillHeld at WorkerEntry: %+v", f.hcu().Status)
+			}
+			f.virtualization("4.22.0", 0, "LiveMigrate")
+			f.until(upgradev1.PhaseUpgradingNodePools)
+			f.step()
+			f.completeWorker("pool-0")
+
+			// Even after all NodePools converge to 4.22.0, FinalUpgradeVerification must STILL enforce restored CNV updates
+			// and keep intermediate_version="4.21.0" stable on phase metrics.
+			f.virtualization("4.22.0", 0)
+			f.step()
+			if f.hcu().Status.Phase == upgradev1.PhaseCompleted || f.hcu().Status.GuestAssessment.Reason != "CNVWorkloadUpdatesStillHeld" {
+				t.Fatalf("FinalUpgradeVerification skipped RequireRestoredWorkloads after worker convergence: %+v", f.hcu().Status)
+			}
+			f.virtualization("4.22.0", 0, "LiveMigrate")
+			f.until(upgradev1.PhaseCompleted)
+			for _, m := range collectedGauges(t, metricPhase) {
+				for _, l := range m.Label {
+					if l.GetName() == "intermediate_version" && l.GetValue() != "4.21.0" {
+						t.Fatalf("intermediate_version flipped on adopted EUS completion: %q", l.GetValue())
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestVirtualizationSkipsAlreadyPassedIntermediateAcrossAllPhases(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		originVer      string
+		originCNV      string
+		interVer       string
+		targetVer      string
+		sameTarget     bool
+		staleStep      bool
+		distinctDigest bool
+	}{
+		{
+			name:      "zstream-above-intermediate-4.22.10-to-4.22.22",
+			originVer: "4.22.10",
+			originCNV: "4.22.2",
+			interVer:  "4.21.42",
+			targetVer: "4.22.22",
+		},
+		{
+			name:      "stale-verifying-intermediate-recovery-4.22.10-to-4.22.22",
+			originVer: "4.22.10",
+			originCNV: "4.22.2",
+			interVer:  "4.21.42",
+			targetVer: "4.22.22",
+			staleStep: true,
+		},
+		{
+			name:           "stale-verifying-at-equal-intermediate-distinct-digest-4.21.42-to-4.22.22",
+			originVer:      "4.21.42",
+			originCNV:      "4.21.6",
+			interVer:       "4.21.42",
+			targetVer:      "4.22.22",
+			staleStep:      true,
+			distinctDigest: true,
+		},
+		{
+			name:      "minor-at-intermediate-4.21.42-to-4.22.22",
+			originVer: "4.21.42",
+			originCNV: "4.21.6",
+			interVer:  "4.21.42",
+			targetVer: "4.22.22",
+		},
+		{
+			name:      "minor-above-intermediate-4.21.50-to-4.22.22",
+			originVer: "4.21.50",
+			originCNV: "4.21.8",
+			interVer:  "4.21.42",
+			targetVer: "4.22.22",
+		},
+		{
+			name:       "same-payload-at-target-4.22.22",
+			originVer:  "4.22.22",
+			originCNV:  "4.22.4",
+			interVer:   "4.21.42",
+			targetVer:  "4.22.22",
+			sameTarget: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newUpgradeFlow(t, false, "InPlace", 2, 1)
+			originImg := regressionImage(tc.originVer)
+			if tc.distinctDigest {
+				prefix, _, _ := strings.Cut(originImg, "@")
+				originImg = prefix + "@sha256:" + strings.Repeat("d", 64)
+			}
+			interImg := regressionImage(tc.interVer)
+			targetImg := regressionImage(tc.targetVer)
+			// Seed HostedCluster, HCP, CPC, guest release, and both NodePools at originVer.
+			hc := regressionHC(tc.originVer)
+			hc.SetUID("flow-cluster")
+			hc.SetGeneration(1)
+			_ = unstructured.SetNestedField(hc.Object, "a5e99fb2-0598-4b34-9081-14236b744c16", "spec", "clusterID")
+			_ = unstructured.SetNestedField(hc.Object, "guest-admin", "status", "kubeconfig", "name")
+			setHealthyHostedClusterStatus(hc, f.clock.Now())
+			if tc.distinctDigest {
+				_ = unstructured.SetNestedField(hc.Object, originImg, "spec", "release", "image")
+				for _, field := range []string{"version", "controlPlaneVersion"} {
+					history, _, _ := unstructured.NestedSlice(hc.Object, "status", field, "history")
+					history[0].(map[string]interface{})["image"] = originImg
+					_ = unstructured.SetNestedSlice(hc.Object, history, "status", field, "history")
+				}
+			}
+			f.publish(hc)
+			f.publish(readyHCP(hc))
+			cpc := readyStepCPC(tc.originVer)
+			cpc.SetNamespace(WorkerControlPlaneNamespace(hc.GetNamespace(), hc.GetName()))
+			f.publish(cpc)
+			setFlowGuestRelease(f.guest, originImg)
+			for i := 0; i < 2; i++ {
+				name := fmt.Sprintf("pool-%d", i)
+				np := regressionNP(name, "")
+				np.SetGeneration(1)
+				backing := flowReadyWorker(np, originImg, "InPlace")
+				f.publish(np)
+				f.publish(backing)
+			}
+
+			// Virtualization has LiveMigrate enabled (NOT held empty) and 0 outdated VMs!
+			f.virtualization(tc.originCNV, 0, "LiveMigrate")
+
+			u := f.hcu()
+			u.Spec.IntermediateReleaseImage = interImg
+			u.Spec.TargetReleaseImage = targetImg
+			if tc.staleStep {
+				u.Status.Phase = upgradev1.PhaseVerifyingControlPlane
+				u.Status.ControlPlaneStatus.Step = "Intermediate"
+				u.Status.ControlPlaneStatus.TargetReleaseImage = interImg
+			}
+			f.publish(u)
+			f.maintainAccess()
+
+			if !tc.sameTarget {
+				if tc.staleStep {
+					f.step() // clears passed Intermediate step and moves to UpgradingControlPlane
+				}
+				f.until(upgradev1.PhaseVerifyingControlPlane)
+				got := f.hcu()
+				if got.Status.ControlPlaneStatus.TargetReleaseImage != targetImg || got.Status.ControlPlaneStatus.Step != "Target" {
+					t.Fatalf("did not jump directly to target %s: %+v", tc.targetVer, got.Status.ControlPlaneStatus)
+				}
+				for _, m := range collectedGauges(t, metricPhase) {
+					for _, l := range m.Label {
+						if l.GetName() == "intermediate_version" && l.GetValue() != "" {
+							t.Fatalf("skipped intermediate leaked into metricPhase label: %q", l.GetValue())
+						}
+					}
+				}
+				f.publish(f.completeCP())
+				f.virtualization("4.22.4", 0, "LiveMigrate")
+				f.step()
+			}
+
+			f.until(upgradev1.PhaseUpgradingNodePools)
+			if !tc.sameTarget {
+				for i := 0; i < 2; i++ {
+					f.step()
+					f.completeWorker(fmt.Sprintf("pool-%d", i))
+				}
+			}
+			f.until(upgradev1.PhaseCompleted)
+			if got := f.hcu(); got.Status.GuestAssessment == nil || got.Status.GuestAssessment.Reason == "CNVWorkloadUpdatesNotHeld" {
+				t.Fatalf("unexpected guest assessment at completion: %+v", got.Status.GuestAssessment)
+			}
+			for _, m := range collectedGauges(t, metricPhase) {
+				for _, l := range m.Label {
+					if l.GetName() == "intermediate_version" && l.GetValue() != "" {
+						t.Fatalf("skipped intermediate leaked into metricPhase label at completion: %q", l.GetValue())
+					}
+				}
+			}
+			// Clearing the unused intermediateReleaseImage on Completed must NOT reset PhaseCompleted.
+			u = f.hcu()
+			u.Spec.IntermediateReleaseImage = ""
+			u.Generation++
+			f.publish(u)
+			f.step()
+			if f.hcu().Status.Phase != upgradev1.PhaseCompleted {
+				t.Fatalf("clearing unused intermediateReleaseImage reset Completed phase to %s", f.hcu().Status.Phase)
 			}
 		})
 	}

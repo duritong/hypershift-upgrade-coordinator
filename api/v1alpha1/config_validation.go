@@ -267,7 +267,6 @@ func ComputePlanHash(spec HostedClusterUpgradeSpec, cmDigests map[string]string)
 	}
 	type planCanonical struct {
 		TargetRelease       string                `json:"targetRelease"`
-		IntermediateRelease string                `json:"intermediateRelease,omitempty"`
 		ImageContentSources *[]ImageContentSource `json:"imageContentSources,omitempty"`
 		Groups              []groupConfigEntry    `json:"groups,omitempty"`
 		PoolConfigs         []poolConfigEntry     `json:"poolConfigs,omitempty"`
@@ -275,9 +274,8 @@ func ComputePlanHash(spec HostedClusterUpgradeSpec, cmDigests map[string]string)
 	}
 
 	plan := planCanonical{
-		TargetRelease:       spec.TargetReleaseImage,
-		IntermediateRelease: spec.IntermediateReleaseImage,
-		CMDigests:           cmDigests,
+		TargetRelease: spec.TargetReleaseImage,
+		CMDigests:     cmDigests,
 	}
 	if spec.ControlPlane.ImageContentSources != nil {
 		ics := make([]ImageContentSource, len(*spec.ControlPlane.ImageContentSources))

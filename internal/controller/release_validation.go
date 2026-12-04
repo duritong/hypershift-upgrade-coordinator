@@ -84,6 +84,12 @@ func (r *HostedClusterUpgradeReconciler) verifyReleasePayloads(ctx context.Conte
 		if currentVersion != "" {
 			current = currentVersion
 		}
+		if _, err := upgradev1alpha1.ExtractVersion(current); err != nil {
+			specImg, _, _ := unstructured.NestedString(hc.Object, "spec", "release", "image")
+			if current == "" || samePayload(current, specImg) {
+				current = specImg
+			}
+		}
 		_, currentErr := upgradev1alpha1.ExtractVersion(current)
 		if currentErr != nil || upgradev1alpha1.IsUpstreamGreater(current, version) {
 			if arch != targetArch {

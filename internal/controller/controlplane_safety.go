@@ -253,10 +253,12 @@ func hcpConditionsFresh(hcp *unstructured.Unstructured) bool {
 func plannedControlPlaneRelease(hc *unstructured.Unstructured, hcu *upgradev1alpha1.HostedClusterUpgrade) (string, error) {
 	baseline, current := GetHostedClusterCurrentRelease(hc)
 	next := hcu.Spec.TargetReleaseImage
+	intermediateActive := false
 	if intermediate := hcu.Spec.IntermediateReleaseImage; intermediate != "" {
 		v, _ := upgradev1alpha1.ExtractVersion(intermediate)
 		if upgradev1alpha1.IsUpstreamGreater(current, v) {
 			next = intermediate
+			intermediateActive = true
 		}
 	}
 	active := ""
@@ -277,7 +279,11 @@ func plannedControlPlaneRelease(hc *unstructured.Unstructured, hcu *upgradev1alp
 			continue
 		}
 		candidate := ""
-		for _, planned := range []string{hcu.Spec.IntermediateReleaseImage, hcu.Spec.TargetReleaseImage} {
+		plannedCandidates := []string{hcu.Spec.TargetReleaseImage}
+		if intermediateActive {
+			plannedCandidates = []string{hcu.Spec.IntermediateReleaseImage, hcu.Spec.TargetReleaseImage}
+		}
+		for _, planned := range plannedCandidates {
 			if samePayload(image, planned) {
 				candidate = planned
 			}
@@ -295,6 +301,179 @@ func plannedControlPlaneRelease(hc *unstructured.Unstructured, hcu *upgradev1alp
 		return "", fmt.Errorf("same-version control plane payload replacement is unsupported")
 	}
 	return next, nil
+}
+
+func nodePoolProvenAtOrAbove(np *unstructured.Unstructured, minVer string) bool {
+	if np == nil || minVer == "" {
+		return false
+	}
+	specImg, _, _ := unstructured.NestedString(np.Object, "spec", "release", "image")
+	specVer, specErr := upgradev1alpha1.ExtractVersion(specImg)
+	if specErr == nil && upgradev1alpha1.IsUpstreamGreater(specVer, minVer) {
+		return false
+	}
+	statusRaw, _, _ := unstructured.NestedString(np.Object, "status", "version")
+	if statusRaw != "" {
+		statusVer, err := upgradev1alpha1.ExtractVersion(statusRaw)
+		if err != nil || upgradev1alpha1.IsUpstreamGreater(statusVer, minVer) {
+			return false
+		}
+	} else if specErr != nil {
+		return false
+	}
+	specRep, hasSpecRep, _ := unstructured.NestedInt64(np.Object, "spec", "replicas")
+	statusRep, hasStatusRep, _ := unstructured.NestedInt64(np.Object, "status", "replicas")
+	zeroScaled := hasSpecRep && specRep == 0 && (!hasStatusRep || statusRep == 0)
+	buckets, found, err := unstructured.NestedSlice(np.Object, "status", "nodesInfo", "nodeVersions")
+	if err != nil {
+		return false
+	}
+	if !found || len(buckets) == 0 {
+		return zeroScaled
+	}
+	for _, item := range buckets {
+		bucket, ok := item.(map[string]interface{})
+		if !ok {
+			return false
+		}
+		ocpVer, _ := bucket["ocpVersion"].(string)
+		v, err := upgradev1alpha1.ExtractVersion(ocpVer)
+		if err != nil || upgradev1alpha1.IsUpstreamGreater(v, minVer) {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveInitialVersion returns the lowest observed semantic version across the
+// HostedCluster and its associated NodePools so adopting an already-advanced
+// control plane over older workers preserves the true origin version for both
+// intermediate virtualization gates and Prometheus version labels.
+func (r *HostedClusterUpgradeReconciler) resolveInitialVersion(ctx context.Context, hcu *upgradev1alpha1.HostedClusterUpgrade, hc *unstructured.Unstructured) string {
+	if hc == nil {
+		return ""
+	}
+	hcImg, origin := GetHostedClusterCurrentRelease(hc)
+	if _, err := upgradev1alpha1.ExtractVersion(origin); err != nil {
+		origin = ""
+		specImg, _, _ := unstructured.NestedString(hc.Object, "spec", "release", "image")
+		if hcImg == "" || samePayload(hcImg, specImg) {
+			if v, sErr := upgradev1alpha1.ExtractVersion(specImg); sErr == nil {
+				origin = v
+			}
+		}
+	}
+	if origin == "" || hcu == nil {
+		return origin
+	}
+	pools, err := r.listClusterNodePools(ctx, hcu.Namespace, hcu.Name)
+	if err != nil {
+		return ""
+	}
+	for i := range pools.Items {
+		np := &pools.Items[i]
+		cluster, _, _ := unstructured.NestedString(np.Object, "spec", "clusterName")
+		if cluster != hcu.Name {
+			continue
+		}
+		consider := func(v string) {
+			if v != "" && upgradev1alpha1.IsUpstreamGreater(v, origin) {
+				origin = v
+			}
+		}
+		specImg, _, _ := unstructured.NestedString(np.Object, "spec", "release", "image")
+		specVer, specErr := upgradev1alpha1.ExtractVersion(specImg)
+		if specErr == nil {
+			consider(specVer)
+		}
+		statusRaw, _, _ := unstructured.NestedString(np.Object, "status", "version")
+		if statusRaw != "" {
+			statusVer, err := upgradev1alpha1.ExtractVersion(statusRaw)
+			if err != nil {
+				return ""
+			}
+			consider(statusVer)
+		} else if specErr != nil {
+			return ""
+		}
+		specRep, hasSpecRep, _ := unstructured.NestedInt64(np.Object, "spec", "replicas")
+		statusRep, hasStatusRep, _ := unstructured.NestedInt64(np.Object, "status", "replicas")
+		zeroScaled := hasSpecRep && specRep == 0 && (!hasStatusRep || statusRep == 0)
+		buckets, found, err := unstructured.NestedSlice(np.Object, "status", "nodesInfo", "nodeVersions")
+		if err != nil {
+			return ""
+		}
+		if !found || len(buckets) == 0 {
+			if !zeroScaled {
+				return ""
+			}
+			continue
+		}
+		for _, item := range buckets {
+			bucket, ok := item.(map[string]interface{})
+			if !ok {
+				return ""
+			}
+			ocpVer, _ := bucket["ocpVersion"].(string)
+			v, vErr := upgradev1alpha1.ExtractVersion(ocpVer)
+			if vErr != nil || v == "" {
+				return ""
+			}
+			consider(v)
+		}
+	}
+	return origin
+}
+
+// upgradeUsesIntermediate reports whether Spec.IntermediateReleaseImage is part of
+// this upgrade's active or completed path. It fails closed (returns true) unless
+// persisted origin, control plane, and all associated NodePools are positively
+// proven to be at or above the intermediate version.
+func (r *HostedClusterUpgradeReconciler) upgradeUsesIntermediate(ctx context.Context, hcu *upgradev1alpha1.HostedClusterUpgrade, hc *unstructured.Unstructured) bool {
+	if hcu == nil || hcu.Spec.IntermediateReleaseImage == "" {
+		return false
+	}
+	intVer, err := upgradev1alpha1.ExtractVersion(hcu.Spec.IntermediateReleaseImage)
+	if err != nil || intVer == "" {
+		return true
+	}
+	if hcu.Status.InitialVersion != "" {
+		initVer, err := upgradev1alpha1.ExtractVersion(hcu.Status.InitialVersion)
+		if err != nil || upgradev1alpha1.IsUpstreamGreater(initVer, intVer) {
+			return true
+		}
+	}
+	if hc == nil {
+		return hcu.Status.Phase != upgradev1alpha1.PhaseCompleted || hcu.Status.InitialVersion == ""
+	}
+	cpImg, cpVer := GetHostedClusterCurrentRelease(hc)
+	if _, err := upgradev1alpha1.ExtractVersion(cpVer); err != nil {
+		cpVer = ""
+		specImg, _, _ := unstructured.NestedString(hc.Object, "spec", "release", "image")
+		if cpImg == "" || samePayload(cpImg, specImg) {
+			cpVer, _ = upgradev1alpha1.ExtractVersion(specImg)
+		}
+	}
+	if cpVer == "" {
+		return hcu.Status.Phase != upgradev1alpha1.PhaseCompleted || hcu.Status.InitialVersion == ""
+	}
+	if _, err := upgradev1alpha1.ExtractVersion(cpVer); err != nil || upgradev1alpha1.IsUpstreamGreater(cpVer, intVer) {
+		return true
+	}
+	if hcu.Status.Phase == upgradev1alpha1.PhaseCompleted {
+		return hcu.Status.InitialVersion == ""
+	}
+	pools, err := r.listClusterNodePools(ctx, hcu.Namespace, hcu.Name)
+	if err != nil {
+		return true
+	}
+	for i := range pools.Items {
+		cluster, _, _ := unstructured.NestedString(pools.Items[i].Object, "spec", "clusterName")
+		if cluster == hcu.Name && !nodePoolProvenAtOrAbove(&pools.Items[i], intVer) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *HostedClusterUpgradeReconciler) verifyControlPlane(ctx context.Context, hcu *upgradev1alpha1.HostedClusterUpgrade, hc *unstructured.Unstructured, image string) error {

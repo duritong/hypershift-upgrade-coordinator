@@ -226,8 +226,7 @@ Both admission (`api/v1alpha1/hostedclusterupgrade_webhook.go`) and controller p
 
 ### 4.2 Cluster-Aware Validation (`validateUpgradeSpec` & `validateUpgradePlan`)
 1. **Webhook `ValidateUpdate` fix (`hostedclusterupgrade_webhook.go:68-82`)**:
-   - Currently, `ValidateUpdate` only calls `v.validateUpgradeSpec` when `TargetReleaseImage` or `IntermediateReleaseImage` changes. Update `ValidateUpdate` to **always** validate config/pool references when `controlPlane.imageContentSources`, `nodePoolGroups`, or `nodePoolConfigs` change (and keep `validateUpgradePath` gated on release changes or run against current HC state with `samePayload` allowed when `IntermediateReleaseImage == ""`).
-   - Reject non-empty `spec.intermediateReleaseImage` on same-version (`samePayload`) config rollouts (already enforced by `ValidateUpgradePath`; add explicit test).
+   - Currently, `ValidateUpdate` only calls `v.validateUpgradeSpec` when `TargetReleaseImage` or `IntermediateReleaseImage` changes. Update `ValidateUpdate` to **always** validate config/pool references when `controlPlane.imageContentSources`, `nodePoolGroups`, or `nodePoolConfigs` change (and run `validateUpgradePath` against current HC state with `samePayload` allowed; `ValidateUpgradePath` skips already-passed `spec.intermediateReleaseImage < targetReleaseImage` while rejecting `intermediate >= target`).
 2. **`nodePoolConfigs[].name` membership check**:
    - Every `name` in `spec.nodePoolConfigs` must match an existing `NodePool` in `hcu.Namespace` with `spec.clusterName == hcu.Name`. Reject unknown or foreign-cluster `NodePool` names so typos fail closed instead of silently skipping config rollout.
 3. **Referenced Source `ConfigMap` Verification (`api/v1alpha1/config_validation.go`)**:
@@ -289,10 +288,9 @@ Multiple `HostedCluster`s in `<hc_namespace>` (e.g. `clusters`) may reference th
 ### 6.1 Canonical Plan Digest & `PhaseCompleted` Re-Entry
 Define `computePlanHash(hcu, resolvedCMDigests)` in `internal/controller/`:
 - Canonical JSON / SHA-256 over:
-  1. `hcu.Spec.TargetReleaseImage`
-  2. `hcu.Spec.IntermediateReleaseImage`
-  3. Canonicalized `hcu.Spec.ControlPlane.ImageContentSources` (`nil` vs `[]` distinguished; `mirrors` sorted if HyperShift treats `mirrors` as set/ordered—preserve exact slice order for `source` and `mirrors` to match `HostedCluster` spec equality)
-  4. Per-group (`nodePoolGroups[]`) and per-pool (`nodePoolConfigs[]`) source `Config` and `TuningConfig` `LocalObjectReference` names plus each referenced source `ConfigMap`'s UID-independent `ConfigMapContentDigest(cm)` (`sha256(data["config"] + "\x00" + data["tuning"])`).
+  1. `hcu.Spec.TargetReleaseImage` (`spec.intermediateReleaseImage` is excluded so adding or clearing a transient/skipped intermediate hop never invalidates `Completed`)
+  2. Canonicalized `hcu.Spec.ControlPlane.ImageContentSources` (`nil` vs `[]` distinguished; exact slice order preserved for `source` and `mirrors` to match `HostedCluster` spec equality)
+  3. Per-group (`nodePoolGroups[]`) and per-pool (`nodePoolConfigs[]`) source `Config` and `TuningConfig` `LocalObjectReference` names plus each referenced source `ConfigMap`'s UID-independent `ConfigMapContentDigest(cm)` (`sha256(data["config"] + "\x00" + data["tuning"])`).
 - **Re-entry check (`hostedclusterupgrade_controller.go:475-491`)**:
   - When `hcu.Status.Phase == PhaseCompleted`:
     - Re-enter (`reset status` preserving `GuestAccess` and foreign conditions, setting `InitialVersion` to current active version) if:

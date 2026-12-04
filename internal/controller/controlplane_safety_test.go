@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -48,6 +49,163 @@ func TestControlPlaneInFlightIdentity(t *testing.T) {
 		if c.writes != 0 || (target && got.Status.ControlPlaneStatus.TargetReleaseImage != image) || (!target && got.Status.Phase != upgradev1alpha1.PhaseBlocked) {
 			t.Fatalf("in-flight request overwritten or not adopted: %+v writes=%d", got.Status, c.writes)
 		}
+	}
+}
+
+func TestControlPlaneRejectsInFlightDowngradeToSkippedIntermediate(t *testing.T) {
+	hcu := regressionHCU(upgradev1alpha1.PhaseUpgradingControlPlane)
+	hcu.Spec.IntermediateReleaseImage = regressionImage("4.21.42")
+	hcu.Spec.TargetReleaseImage = regressionImage("4.22.22")
+	hc := regressionHC("4.22.10")
+	// External actor sets HostedCluster.spec.release.image back to the already-passed intermediate.
+	_ = unstructured.SetNestedField(hc.Object, hcu.Spec.IntermediateReleaseImage, "spec", "release", "image")
+	c := &regressionClient{objects: []client.Object{hcu, hc}}
+	got := reconcileRegression(t, c)
+	if c.writes != 0 || got.Status.Phase != upgradev1alpha1.PhaseBlocked || !strings.Contains(got.Status.Message, "conflicting in-flight control plane payload") {
+		t.Fatalf("expected downgrade to skipped intermediate to block without writes: status=%+v writes=%d", got.Status, c.writes)
+	}
+}
+
+type failingNodePoolListClient struct {
+	client.Client
+}
+
+func (f *failingNodePoolListClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if uList, ok := list.(*unstructured.UnstructuredList); ok && uList.GroupVersionKind() == gvkNP {
+		return fmt.Errorf("injected NodePool list failure")
+	}
+	return f.Client.List(ctx, list, opts...)
+}
+
+func TestUpgradeUsesIntermediateFailsClosedOnUnprovenWorkerOrListError(t *testing.T) {
+	hcu := regressionHCU(upgradev1alpha1.PhasePreflightChecks)
+	hcu.Spec.IntermediateReleaseImage = regressionImage("4.21.42")
+	hcu.Spec.TargetReleaseImage = regressionImage("4.22.22")
+	hc := regressionHC("4.22.10")
+
+	// 1. NodePool list error fails closed (true).
+	baseClient := &regressionClient{objects: []client.Object{hcu, hc}}
+	rFail := &HostedClusterUpgradeReconciler{Client: &failingNodePoolListClient{Client: baseClient}}
+	if !rFail.upgradeUsesIntermediate(context.Background(), hcu, hc) {
+		t.Fatal("upgradeUsesIntermediate must fail closed when listClusterNodePools errors")
+	}
+
+	// 2. Digest-only NodePool without status.version or nodeVersions fails closed (true).
+	npDigestOnly := regressionNP("workers", "")
+	_, digest, _ := strings.Cut(regressionImage("4.20.24"), "@")
+	_ = unstructured.SetNestedField(npDigestOnly.Object, "quay.io/ocp@"+digest, "spec", "release", "image")
+	unstructured.RemoveNestedField(npDigestOnly.Object, "status", "version")
+	unstructured.RemoveNestedField(npDigestOnly.Object, "status", "nodesInfo")
+	rDigest := &HostedClusterUpgradeReconciler{Client: &regressionClient{objects: []client.Object{hcu, hc, npDigestOnly}}}
+	if !rDigest.upgradeUsesIntermediate(context.Background(), hcu, hc) {
+		t.Fatal("upgradeUsesIntermediate must fail closed on unproven digest-only NodePool")
+	}
+
+	// 3. Non-zero-replica NodePool missing status.nodesInfo.nodeVersions fails closed (true).
+	npMissingBuckets := regressionNP("workers", "")
+	_ = unstructured.SetNestedField(npMissingBuckets.Object, regressionImage("4.22.10"), "spec", "release", "image")
+	_ = unstructured.SetNestedField(npMissingBuckets.Object, "4.22.10", "status", "version")
+	unstructured.RemoveNestedField(npMissingBuckets.Object, "status", "nodesInfo")
+	rMissingBuckets := &HostedClusterUpgradeReconciler{Client: &regressionClient{objects: []client.Object{hcu, hc, npMissingBuckets}}}
+	if !rMissingBuckets.upgradeUsesIntermediate(context.Background(), hcu, hc) {
+		t.Fatal("upgradeUsesIntermediate must fail closed when non-zero-replica NodePool lacks nodeVersions")
+	}
+
+	// 4. Zero-scaled NodePool proven at 4.22.10 clears intermediate (false).
+	npZero := regressionNP("workers", "")
+	_ = unstructured.SetNestedField(npZero.Object, regressionImage("4.22.10"), "spec", "release", "image")
+	_ = unstructured.SetNestedField(npZero.Object, "4.22.10", "status", "version")
+	_ = unstructured.SetNestedField(npZero.Object, int64(0), "spec", "replicas")
+	_ = unstructured.SetNestedField(npZero.Object, int64(0), "status", "replicas")
+	rZero := &HostedClusterUpgradeReconciler{Client: &regressionClient{objects: []client.Object{hcu, hc, npZero}}}
+	if rZero.upgradeUsesIntermediate(context.Background(), hcu, hc) {
+		t.Fatal("zero-scaled NodePool at 4.22.10 should skip 4.21.42 intermediate")
+	}
+
+	// 5. Missing nodeVersions on non-zero-scaled NodePool must not persist an over-high InitialVersion,
+	// and active phases with InitialVersion >= intermediate still fail closed when hc == nil or cpVer == "".
+	if gotInit := rMissingBuckets.resolveInitialVersion(context.Background(), hcu, hc); gotInit != "" {
+		t.Fatalf("resolveInitialVersion persisted %q without nodeVersions buckets", gotInit)
+	}
+	hcuWithInit := hcu.DeepCopy()
+	hcuWithInit.Status.InitialVersion = "4.22.10"
+	if !rZero.upgradeUsesIntermediate(context.Background(), hcuWithInit, nil) {
+		t.Fatal("active phase with hc == nil must fail closed even when InitialVersion >= intermediate")
+	}
+	hcDigestOnly := regressionHC("4.22.10")
+	_, d22, _ := strings.Cut(regressionImage("4.22.10"), "@")
+	_ = unstructured.SetNestedField(hcDigestOnly.Object, "quay.io/ocp@"+d22, "spec", "release", "image")
+	unstructured.RemoveNestedField(hcDigestOnly.Object, "status", "version")
+	if !rZero.upgradeUsesIntermediate(context.Background(), hcuWithInit, hcDigestOnly) {
+		t.Fatal("active phase with unresolved cpVer must fail closed even when InitialVersion >= intermediate")
+	}
+	hcuCompletedUnknown := hcu.DeepCopy()
+	hcuCompletedUnknown.Status.Phase = upgradev1alpha1.PhaseCompleted
+	if !rZero.upgradeUsesIntermediate(context.Background(), hcuCompletedUnknown, regressionHC("4.22.22")) {
+		t.Fatal("PhaseCompleted with empty InitialVersion must fail closed")
+	}
+	hcuCompletedProven := hcuCompletedUnknown.DeepCopy()
+	hcuCompletedProven.Status.InitialVersion = "4.22.10"
+	if rZero.upgradeUsesIntermediate(context.Background(), hcuCompletedProven, regressionHC("4.22.22")) {
+		t.Fatal("PhaseCompleted with InitialVersion >= intermediate must skip intermediate")
+	}
+	hcuCompletedEUS := hcuCompletedUnknown.DeepCopy()
+	hcuCompletedEUS.Status.InitialVersion = "4.20.24"
+	if !rZero.upgradeUsesIntermediate(context.Background(), hcuCompletedEUS, regressionHC("4.22.22")) {
+		t.Fatal("PhaseCompleted with InitialVersion < intermediate must retain intermediate")
+	}
+
+	// 6. PhaseVerifyingControlPlane waits for an active intermediate hop's components to settle before
+	// re-evaluating when spec.intermediateReleaseImage is cleared mid-hop, and re-evaluates immediately
+	// when spec.release.image moves past a Partial intermediate or spec.intermediateReleaseImage changes.
+	started := metav1.NewTime(time.Now().Add(-time.Minute))
+	hcuVerify := regressionHCU(upgradev1alpha1.PhaseVerifyingControlPlane)
+	hcuVerify.Spec.IntermediateReleaseImage = ""
+	hcuVerify.Spec.TargetReleaseImage = regressionImage("4.22.22")
+	hcuVerify.Status.InitialVersion = "4.20.24"
+	hcuVerify.Status.ControlPlaneStatus.Step = "Intermediate"
+	hcuVerify.Status.ControlPlaneStatus.StartTime = &started
+	hcuVerify.Status.ControlPlaneStatus.TargetReleaseImage = regressionImage("4.21.42")
+
+	hcRolling := regressionHC("4.21.42")
+	// Component still rolling out with transient Degraded=True on HC: must stay in VerifyingControlPlane, NOT Block!
+	_ = unstructured.SetNestedSlice(hcRolling.Object, []interface{}{
+		map[string]interface{}{"type": "Available", "status": "True"},
+		map[string]interface{}{"type": "Degraded", "status": "True", "message": "openshift-apiserver restarting"},
+	}, "status", "conditions")
+	cpcRolling := readyStepCPC("4.21.42")
+	cpcRolling.SetNamespace(WorkerControlPlaneNamespace(hcRolling.GetNamespace(), hcRolling.GetName()))
+	_ = unstructured.SetNestedSlice(cpcRolling.Object, []interface{}{
+		map[string]interface{}{"type": "Available", "status": "True"},
+		map[string]interface{}{"type": "RolloutComplete", "status": "False"},
+	}, "status", "conditions")
+	cRolling := &regressionClient{objects: []client.Object{hcuVerify, hcRolling, readyHCP(hcRolling), cpcRolling}}
+	gotRolling := reconcileRegression(t, cRolling)
+	if gotRolling.Status.Phase != upgradev1alpha1.PhaseVerifyingControlPlane {
+		t.Fatalf("cleared intermediate exited VerifyingControlPlane before CP settled: phase=%s msg=%s", gotRolling.Status.Phase, gotRolling.Status.Message)
+	}
+
+	// Once 4.21.42 settles (or spec.intermediateReleaseImage is updated to 4.21.49), it cleanly re-enters UpgradingControlPlane!
+	hcSettled := regressionHC("4.21.42")
+	hcuReplace := hcuVerify.DeepCopy()
+	hcuReplace.Spec.IntermediateReleaseImage = regressionImage("4.21.49")
+	cSettled := &regressionClient{objects: []client.Object{hcuReplace, hcSettled}}
+	addReadyCP(cSettled, hcSettled)
+	gotSettled := reconcileRegression(t, cSettled)
+	if gotSettled.Status.Phase != upgradev1alpha1.PhaseUpgradingControlPlane || gotSettled.Status.ControlPlaneStatus.Step != "" {
+		t.Fatalf("settled replaced intermediate did not re-enter UpgradingControlPlane: %+v", gotSettled.Status)
+	}
+
+	// External advance of hc.spec.release.image to TargetReleaseImage while history[0] is Partial over 4.20.24 Completed re-evaluates immediately!
+	hcPartial := regressionHC("4.20.24")
+	_ = unstructured.SetNestedField(hcPartial.Object, hcuReplace.Spec.TargetReleaseImage, "spec", "release", "image")
+	history, _, _ := unstructured.NestedSlice(hcPartial.Object, "status", "version", "history")
+	history = append([]interface{}{map[string]interface{}{"state": "Partial", "version": "4.22.22", "image": hcuReplace.Spec.TargetReleaseImage}}, history...)
+	_ = unstructured.SetNestedSlice(hcPartial.Object, history, "status", "version", "history")
+	cPartial := &regressionClient{objects: []client.Object{hcuReplace.DeepCopy(), hcPartial}}
+	gotPartial := reconcileRegression(t, cPartial)
+	if gotPartial.Status.Phase != upgradev1alpha1.PhaseUpgradingControlPlane {
+		t.Fatalf("Partial superseded intermediate did not re-enter UpgradingControlPlane: %+v", gotPartial.Status)
 	}
 }
 

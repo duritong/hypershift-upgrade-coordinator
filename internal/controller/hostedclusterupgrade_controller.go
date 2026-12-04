@@ -351,7 +351,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 			uHC = nil
 		}
 		if uHC != nil && hcu.Status.InitialVersion == "" {
-			_, hcu.Status.InitialVersion = GetHostedClusterCurrentRelease(uHC)
+			hcu.Status.InitialVersion = r.resolveInitialVersion(ctx, hcu, uHC)
 		}
 		r.observeGuest(ctx, hcu, uHC)
 
@@ -409,7 +409,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 
 	if hcu.Status.InitialVersion == "" {
-		_, hcu.Status.InitialVersion = GetHostedClusterCurrentRelease(uHC)
+		hcu.Status.InitialVersion = r.resolveInitialVersion(ctx, hcu, uHC)
 	}
 
 	// Admission may have been bypassed, and the cluster may have changed since
@@ -527,7 +527,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 				ManagedConfigMaps:    hcu.Status.ManagedConfigMaps,
 				TargetReleaseSummary: upgradev1alpha1.FormatShortReleaseImage(hcu.Spec.TargetReleaseImage),
 			}
-			_, hcu.Status.InitialVersion = GetHostedClusterCurrentRelease(uHC)
+			hcu.Status.InitialVersion = r.resolveInitialVersion(ctx, hcu, uHC)
 		} else if hcu.Status.CompletedPlanHash == "" {
 			hcu.Status.CompletedPlanHash = currentPlanHash
 		}
@@ -726,7 +726,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 			break
 		}
 		stepLabel := "Target"
-		if nextReleaseImage == hcu.Spec.IntermediateReleaseImage {
+		if hcu.Spec.IntermediateReleaseImage != "" && samePayload(nextReleaseImage, hcu.Spec.IntermediateReleaseImage) && !samePayload(nextReleaseImage, hcu.Spec.TargetReleaseImage) {
 			stepLabel = "Intermediate"
 		}
 		previousImage, _, _ := unstructured.NestedString(uHC.Object, "spec", "release", "image")
@@ -865,16 +865,30 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 		expectedVer, _ := upgradev1alpha1.ExtractVersion(expectedRelease)
 		targetVer, _ := upgradev1alpha1.ExtractVersion(hcu.Spec.TargetReleaseImage)
 		_, completedVer := GetHostedClusterCurrentRelease(uHC)
-		if upgradev1alpha1.IsUpstreamGreater(expectedVer, completedVer) {
+		requestedImg, _, _ := unstructured.NestedString(uHC.Object, "spec", "release", "image")
+		skippedOrSupersededIntermediate := false
+		if expectedVer != "" && expectedVer != targetVer {
+			if requestedImg != "" && !samePayload(requestedImg, expectedRelease) {
+				skippedOrSupersededIntermediate = hasCompletedVersionHistory(uHC)
+			} else if (!r.upgradeUsesIntermediate(ctx, hcu, uHC) || !samePayload(expectedRelease, hcu.Spec.IntermediateReleaseImage)) &&
+				!isControlPlaneVersionRolloutActive(uHC, requestedImg) &&
+				r.verifyControlPlaneReleaseSettled(ctx, hcu, uHC, expectedRelease) == nil {
+				skippedOrSupersededIntermediate = true
+			}
+		}
+		if upgradev1alpha1.IsUpstreamGreater(expectedVer, completedVer) || skippedOrSupersededIntermediate {
+			hcu.Status.ControlPlaneStatus.StartTime = nil
 			if completedVer != targetVer {
+				hcu.Status.ControlPlaneStatus.Step = ""
+				hcu.Status.ControlPlaneStatus.TargetReleaseImage = ""
 				hcu.Status.Phase = upgradev1alpha1.PhaseUpgradingControlPlane
 				hcu.Status.Message = "Saved control plane hop already passed. Re-evaluating the remaining upgrade path."
 				break
 			}
 			expectedRelease = hcu.Spec.TargetReleaseImage
 			expectedVer = targetVer
+			hcu.Status.ControlPlaneStatus.Step = "Target"
 			hcu.Status.ControlPlaneStatus.TargetReleaseImage = expectedRelease
-			hcu.Status.ControlPlaneStatus.StartTime = nil
 		}
 
 		// Re-aggregate CPC status filtering by expectedVer
@@ -1386,8 +1400,9 @@ func (r *HostedClusterUpgradeReconciler) exposePhaseMetrics(ctx context.Context,
 		}
 	}
 
+	useIntermediate := r.upgradeUsesIntermediate(ctx, hcu, uHC)
 	var intermediateVer string
-	if hcu.Spec.IntermediateReleaseImage != "" {
+	if useIntermediate {
 		intermediateVer, _ = upgradev1alpha1.ExtractVersion(hcu.Spec.IntermediateReleaseImage)
 	}
 	now := r.now()
@@ -1407,7 +1422,7 @@ func (r *HostedClusterUpgradeReconciler) exposePhaseMetrics(ctx context.Context,
 		return
 	}
 	cp := hcu.Status.ControlPlaneStatus
-	if start := cp.StartTime; start != nil && (cp.TargetReleaseImage == hcu.Spec.TargetReleaseImage || cp.TargetReleaseImage == hcu.Spec.IntermediateReleaseImage) {
+	if start := cp.StartTime; start != nil && (cp.TargetReleaseImage == hcu.Spec.TargetReleaseImage || (useIntermediate && cp.TargetReleaseImage == hcu.Spec.IntermediateReleaseImage)) {
 		metricStepDuration.WithLabelValues(hcu.Namespace, hcu.Name, "ControlPlane", currentVer, targetVer).Set(r.now().Sub(start.Time).Seconds())
 	}
 	for _, np := range hcu.Status.NodePoolStatuses {
