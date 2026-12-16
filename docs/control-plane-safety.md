@@ -6,7 +6,7 @@ The HyperShift Upgrade Coordinator (HUC) enforces strict safety gates before and
 
 ## 1. Upgrade Plan & Version Progression
 
-- **Supported Path Responsibility:** HUC validates that planned upgrade hops follow valid semantic versioning rules (same major version, at most one minor hop per step). SRE teams must ensure that the planned path is supported by the OpenShift update graph and HyperShift release matrix. HUC does not query the OpenShift update graph service dynamically.
+- **Supported Path Responsibility:** HUC validates that planned upgrade hops follow valid OpenShift 4.x / 5.x semantic versioning rules (at most one normalized minor hop per step, modeling OCP `5.0` as dual-versioned with `4.23` so `4.22 -> 4.23`, `4.22 -> 5.0`, and `4.23 -> 5.0` are all allowed while unsupported majors and multi-minor jumps are rejected). Clusters configured with independent `spec.controlPlaneRelease` overrides or `spec.autoNode` (Karpenter) are rejected. SRE teams must ensure that the planned path is supported by the OpenShift update graph and HyperShift release matrix. HUC does not query the OpenShift update graph service dynamically.
 - **Monotonic Progression & Bootstrap Equality:** Upgrades must strictly advance forward:
   $$\text{Current Version} < \text{Intermediate Version} < \text{Target Version}$$
   Downgrades and lateral version changes with differing digests are rejected by admission webhooks and preflight controllers. A `HostedClusterUpgrade` matching the current control plane version is accepted by admission if and only if it specifies the exact identical immutable payload digest (`samePayload`) without intermediate hops, allowing Day-1 GitOps bootstrapping and baseline adoption. This adopts the control plane only; NodePools behind the target remain subject to the configured rollout policy.
@@ -21,9 +21,9 @@ To prevent worker nodes from becoming unsupported or disconnected during control
 2. Requesting any control plane release change (both intermediate and target hops).
 
 ### Skew Rules
-- **Maximum Skew:** Every NodePool (`status.version` and `status.nodesInfo.nodeVersions[].ocpVersion`) must be within **three minor versions (n-3)** of the active control plane and all remaining planned hops.
-- **No Workers Ahead of Control Plane:** Worker nodes cannot run a version newer than the control plane (including newer patch versions).
-- **Observable Telemetry Required:** NodePools must report active version information. If a pool has unpopulated version telemetry (for example, a pool newly created or scaled to zero without version history), HUC pauses the upgrade until observable version status is available.
+- **Maximum Skew:** Every NodePool (`status.version` and `status.nodesInfo.nodeVersions[].ocpVersion`) must be within **three normalized minor versions (n-3)** of the active control plane and all remaining planned hops (including across the `4.23`/`5.0` major boundary, e.g. `5.0`–`5.2` control planes with `4.22` workers).
+- **No Workers Ahead of Control Plane:** Worker nodes cannot run a version newer than the control plane (including newer patch versions or `5.0` workers under a `4.23` control plane).
+- **Observable Telemetry & Zero-Scaled Pools:** Non-empty NodePools must report `status.version` and `status.nodesInfo.nodeVersions`. Intentionally zero-scaled pools (`spec.replicas: 0` with `0` status/CAPI replicas, or `spec.autoScaling.min: 0` proven at `0` desired/actual replicas on the authoritative CAPI `MachineDeployment`/`MachineSet`) still validate `status.version` without requiring active node buckets; unpopulated telemetry on non-zero pools blocks control-plane progression.
 
 ---
 

@@ -38,12 +38,14 @@ func Assess(s Snapshot, current Target, policy Policy, now time.Time) Result {
 		if !validRelease(policy.NextRelease) || !upgradev1.IsUpstreamGreater(current.Expected.Version, policy.NextRelease.Version) {
 			return fail(UnsupportedEvidence, "InvalidNextRelease")
 		}
-		major, m, _ := upgradev1.GetMajorMinor(current.Expected.Version)
-		nextMajor, n, _ := upgradev1.GetMajorMinor(policy.NextRelease.Version)
-		if major != nextMajor || n-m > 1 {
+		m, currErr := upgradev1.GetNormalizedOCPMinor(current.Expected.Version)
+		n, nextErr := upgradev1.GetNormalizedOCPMinor(policy.NextRelease.Version)
+		if currErr != nil || nextErr != nil || n < m || n-m > 1 {
 			return fail(UnsupportedEvidence, "InvalidNextRelease")
 		}
-		minor = n != m
+		major, currMinor, _ := upgradev1.GetMajorMinor(current.Expected.Version)
+		nextMajor, nextMinor, _ := upgradev1.GetMajorMinor(policy.NextRelease.Version)
+		minor = major != nextMajor || currMinor != nextMinor
 	} else if policy.NextRelease != (Release{}) {
 		return fail(UnsupportedEvidence, "UnexpectedNextRelease")
 	}

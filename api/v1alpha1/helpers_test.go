@@ -126,9 +126,21 @@ func TestValidateUpgradePath(t *testing.T) {
 		{"recovery intermediate above target", "4.22.0", image("4.22.0"), image("4.23.0"), true, true},
 		{"recovery downgrade", "4.22.1", image("4.22.0"), "", true, true},
 		{"admission downgrade", "4.22.1", image("4.22.0"), "", false, true},
-		{"major jump", "4.22.0", image("5.0.0"), "", true, true},
+		{"4.22 to 5.0 one minor bridge", "4.22.0", image("5.0.0"), "", false, false},
+		{"4.22 to 4.23 one minor", "4.22.10", image("4.23.2"), "", false, false},
+		{"4.23 to 5.0 dual version hop even from higher patch", "4.23.5", image("5.0.0"), "", false, false},
+		{"5.0 to 4.23 downgrade rejected", "5.0.0", image("4.23.5"), "", true, true},
+		{"4.23 to 5.1 one minor", "4.23.2", image("5.1.0"), "", false, false},
+		{"4.21 to 5.0 via 4.22 EUS", "4.21.5", image("5.0.0"), image("4.22.10"), false, false},
+		{"4.22 to 5.1 via 4.23 EUS", "4.22.5", image("5.1.0"), image("4.23.2"), false, false},
+		{"4.22 to 5.1 via 5.0 EUS", "4.22.5", image("5.1.0"), image("5.0.1"), false, false},
+		{"4.22 to 5.0 via 4.23 bridge", "4.22.5", image("5.0.0"), image("4.23.2"), false, false},
+		{"5.0 skips passed 4.23 intermediate to 5.1", "5.0.1", image("5.1.0"), image("4.23.5"), false, false},
+		{"4.21 to 5.0 direct multi minor rejected", "4.21.5", image("5.0.0"), "", false, true},
+		{"unsupported major 6 rejected", "5.2.0", image("6.0.0"), "", true, true},
+		{"unsupported 4.24 above bridge rejected", "4.23.0", image("4.24.0"), "", true, true},
 		{"skipped major mismatch", "4.21.0", image("4.22.0"), image("3.21.0"), false, true},
-		{"future major mismatch", "4.21.0", image("4.22.0"), image("5.0.0"), false, true},
+		{"future major intermediate above target", "4.21.0", image("4.22.0"), image("5.0.0"), false, true},
 		{"direct multi minor", "4.20.0", image("4.22.0"), "", false, true},
 		{"first hop multi minor", "4.20.0", image("4.23.0"), image("4.22.0"), false, true},
 		{"second hop multi minor", "4.20.0", image("4.23.0"), image("4.21.0"), false, true},
@@ -232,6 +244,33 @@ func TestGetMajorMinor(t *testing.T) {
 
 	_, _, errBadMinor := GetMajorMinor("4.abc.0")
 	g.Expect(errBadMinor).To(HaveOccurred())
+}
+
+func TestGetNormalizedOCPMinor(t *testing.T) {
+	g := NewWithT(t)
+	for _, tc := range []struct {
+		ver     string
+		want    int
+		wantErr bool
+	}{
+		{"4.20.44", 20, false},
+		{"4.22.25", 22, false},
+		{"4.23.0", 23, false},
+		{"5.0.0", 23, false},
+		{"5.1.3", 24, false},
+		{"5.2.0-rc.1", 25, false},
+		{"4.24.0", 0, true},
+		{"3.11.0", 0, true},
+		{"6.0.0", 0, true},
+	} {
+		got, err := GetNormalizedOCPMinor(tc.ver)
+		if tc.wantErr {
+			g.Expect(err).To(HaveOccurred(), tc.ver)
+		} else {
+			g.Expect(err).NotTo(HaveOccurred(), tc.ver)
+			g.Expect(got).To(Equal(tc.want), tc.ver)
+		}
+	}
 }
 
 func TestHostedClusterUpgradeDeepCopy(t *testing.T) {

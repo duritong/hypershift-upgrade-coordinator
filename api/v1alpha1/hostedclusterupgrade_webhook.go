@@ -95,7 +95,10 @@ func (v *HostedClusterUpgradeCustomValidator) ValidateUpdate(ctx context.Context
 		if err := rdr.Get(ctx, client.ObjectKeyFromObject(newObj), hc); err != nil {
 			return nil, err
 		}
-		return nil, RejectControlPlaneReleaseOverride(hc)
+		if err := RejectControlPlaneReleaseOverride(hc); err != nil {
+			return nil, err
+		}
+		return nil, RejectAutoNode(hc)
 	}
 
 	return nil, nil
@@ -307,6 +310,9 @@ func (v *HostedClusterUpgradeCustomValidator) validateUpgradeSpec(ctx context.Co
 	if err := RejectControlPlaneReleaseOverride(uHC); err != nil {
 		return err
 	}
+	if err := RejectAutoNode(uHC); err != nil {
+		return err
+	}
 	currentImage, currentVersion := GetHostedClusterCurrentRelease(uHC)
 	if currentVersion == "" {
 		currentVersion = currentImage
@@ -341,4 +347,27 @@ func RejectControlPlaneReleaseOverride(hc *unstructured.Unstructured) error {
 		return fmt.Errorf("HostedCluster spec.controlPlaneRelease override is unsupported; remove it before coordinating an upgrade")
 	}
 	return nil
+}
+
+// RejectAutoNode blocks clusters configured with AutoNode (Karpenter), whose
+// guest-provisioned nodes roll out asynchronously outside HyperShift NodePool CRs.
+func RejectAutoNode(obj *unstructured.Unstructured) error {
+	if obj == nil {
+		return nil
+	}
+	value, found, err := unstructured.NestedFieldNoCopy(obj.Object, "spec", "autoNode")
+	if err != nil {
+		return err
+	}
+	if !found || value == nil {
+		return nil
+	}
+	if m, ok := value.(map[string]interface{}); ok && len(m) == 0 {
+		return nil
+	}
+	kind := obj.GetKind()
+	if kind == "" {
+		kind = "HostedCluster"
+	}
+	return fmt.Errorf("%s spec.autoNode (Karpenter) is unsupported; remove it before coordinating an upgrade", kind)
 }

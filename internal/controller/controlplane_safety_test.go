@@ -898,3 +898,169 @@ func TestOCP420LegacyControlPlaneBaseline(t *testing.T) {
 		})
 	}
 }
+
+func TestOCP5BridgeSkewZeroReplicaAutoNodeAndObservability(t *testing.T) {
+	t.Run("4.22/4.23 -> 5.x worker skew and Upgradeable gate", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, cpFrom, inter, cpTo, workerVer string
+			wantSkewErr                          bool
+		}{
+			{"4.22 -> 5.0 with 4.22 workers", "4.22.25", "", "5.0.0", "4.22.25", false},
+			{"4.22 -> 5.0 with 4.20 (n-3) workers", "4.22.25", "", "5.0.0", "4.20.44", false},
+			{"4.22 -> 5.0 with 4.19 (n-4) workers rejected", "4.22.25", "", "5.0.0", "4.19.18", true},
+			{"4.23.5 -> 5.0.0 with 4.23.5 workers", "4.23.5", "", "5.0.0", "4.23.5", false},
+			{"4.22 -> 5.0 -> 5.1 EUS with 4.22 workers", "4.22.10", "5.0.0", "5.1.0", "4.22.10", false},
+			{"4.22 -> 4.23 -> 5.1 EUS with 4.21 (n-3 at 5.1) workers", "4.22.10", "4.23.2", "5.1.0", "4.21.42", false},
+			{"4.22 -> 5.0 -> 5.1 EUS with 4.20 (n-4 at 5.1) workers rejected", "4.22.10", "5.0.0", "5.1.0", "4.20.44", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				hcu := regressionHCU(upgradev1alpha1.PhasePreflightChecks)
+				hcu.Spec.TargetReleaseImage = regressionImage(tc.cpTo)
+				if tc.inter != "" {
+					hcu.Spec.IntermediateReleaseImage = regressionImage(tc.inter)
+				}
+				hc := regressionHC(tc.cpFrom)
+				np := regressionNP("workers", "")
+				_ = unstructured.SetNestedField(np.Object, regressionImage(tc.workerVer), "spec", "release", "image")
+				_ = unstructured.SetNestedField(np.Object, tc.workerVer, "status", "version")
+				_ = unstructured.SetNestedSlice(np.Object, []interface{}{
+					map[string]interface{}{"ocpVersion": tc.workerVer, "readyNodeCount": int64(2)},
+				}, "status", "nodesInfo", "nodeVersions")
+				r := &HostedClusterUpgradeReconciler{Client: &regressionClient{objects: []client.Object{hcu, hc, np}}}
+				err := r.validateControlPlaneWorkerSkew(context.Background(), hcu, hc)
+				if (err != nil) != tc.wantSkewErr {
+					t.Fatalf("validateControlPlaneWorkerSkew() err = %v, wantErr %t", err, tc.wantSkewErr)
+				}
+			})
+		}
+
+		// 4.23.5 -> 5.0.0 must require ClusterVersionUpgradeable=True.
+		hc423 := regressionHC("4.23.5")
+		_ = unstructured.SetNestedSlice(hc423.Object, []interface{}{
+			map[string]interface{}{"type": "ClusterVersionUpgradeable", "status": "False", "reason": "AdminAckRequired", "message": "ack required"},
+		}, "status", "conditions")
+		if err := canInitiateControlPlane(hc423, "4.23.5", regressionImage("5.0.0")); err == nil {
+			t.Fatal("4.23 -> 5.0 must require ClusterVersionUpgradeable=True")
+		}
+	})
+
+	t.Run("0-replica and scale-from-zero autoScaling.min=0 NodePools pass skew and origin checks only when CAPI proves zero", func(t *testing.T) {
+		hcu := regressionHCU(upgradev1alpha1.PhasePreflightChecks)
+		hcu.Spec.IntermediateReleaseImage = regressionImage("4.23.0")
+		hcu.Spec.TargetReleaseImage = regressionImage("5.0.0")
+		hc := regressionHC("4.23.0")
+
+		// Static spec.replicas=0 without nodeVersions buckets passes skew!
+		npStaticZero := regressionNP("static-zero", "")
+		_ = unstructured.SetNestedField(npStaticZero.Object, regressionImage("4.23.0"), "spec", "release", "image")
+		_ = unstructured.SetNestedField(npStaticZero.Object, "4.23.0", "status", "version")
+		_ = unstructured.SetNestedField(npStaticZero.Object, int64(0), "spec", "replicas")
+		_ = unstructured.SetNestedField(npStaticZero.Object, int64(0), "status", "replicas")
+		unstructured.RemoveNestedField(npStaticZero.Object, "status", "nodesInfo")
+
+		// Scale-from-zero autoScaling.min=0 (no spec.replicas): fails closed without CAPI proof, passes with 0-replica CAPI MachineSet!
+		npAutoZero := regressionNP("auto-zero", "")
+		_ = unstructured.SetNestedField(npAutoZero.Object, "InPlace", "spec", "management", "upgradeType")
+		_ = unstructured.SetNestedField(npAutoZero.Object, regressionImage("4.23.0"), "spec", "release", "image")
+		_ = unstructured.SetNestedField(npAutoZero.Object, "4.23.0", "status", "version")
+		unstructured.RemoveNestedField(npAutoZero.Object, "spec", "replicas")
+		_ = unstructured.SetNestedMap(npAutoZero.Object, map[string]interface{}{"min": int64(0), "max": int64(5)}, "spec", "autoScaling")
+		_ = unstructured.SetNestedField(npAutoZero.Object, int64(0), "status", "replicas")
+		unstructured.RemoveNestedField(npAutoZero.Object, "status", "nodesInfo")
+
+		rNoCAPI := &HostedClusterUpgradeReconciler{Client: &regressionClient{objects: []client.Object{hcu, hc, npStaticZero, npAutoZero}}}
+		if err := rNoCAPI.validateControlPlaneWorkerSkew(context.Background(), hcu, hc); err == nil {
+			t.Fatal("autoScaling.min=0 without CAPI 0-replica proof must fail closed")
+		}
+
+		msZero := &unstructured.Unstructured{}
+		msZero.SetGroupVersionKind(gvkMachineSet)
+		msZero.SetNamespace(WorkerControlPlaneNamespace(npAutoZero.GetNamespace(), hcu.Name))
+		msZero.SetName(npAutoZero.GetName())
+		msZero.SetGeneration(2)
+		msZero.SetAnnotations(map[string]string{workerPoolAnnotation: client.ObjectKeyFromObject(npAutoZero).String()})
+		_ = unstructured.SetNestedField(msZero.Object, int64(0), "spec", "replicas")
+		_ = unstructured.SetNestedField(msZero.Object, int64(2), "status", "observedGeneration")
+
+		rProven := &HostedClusterUpgradeReconciler{Client: &regressionClient{objects: []client.Object{hcu, hc, npStaticZero, npAutoZero, msZero}}}
+		if err := rProven.validateControlPlaneWorkerSkew(context.Background(), hcu, hc); err != nil {
+			t.Fatalf("zero-scaled static and autoScaling.min=0 pools failed skew check: %v", err)
+		}
+		if gotOrigin := rProven.resolveInitialVersion(context.Background(), hcu, hc); gotOrigin != "4.23.0" {
+			t.Fatalf("resolveInitialVersion = %q, want 4.23.0", gotOrigin)
+		}
+		if rProven.upgradeUsesIntermediate(context.Background(), hcu, hc) {
+			t.Fatal("proven zero-scaled pools at 4.23.0 should skip 4.23.0 intermediate")
+		}
+
+		// If autoscaler scales CAPI MachineSet to desired=2 before nodesInfo populates, fail closed again!
+		_ = unstructured.SetNestedField(msZero.Object, int64(2), "spec", "replicas")
+		if err := rProven.validateControlPlaneWorkerSkew(context.Background(), hcu, hc); err == nil {
+			t.Fatal("autoscaled pool with CAPI spec.replicas=2 and missing nodeVersions must fail closed")
+		}
+	})
+
+	t.Run("AutoNode (Karpenter) blocks controller and verifyControlPlane", func(t *testing.T) {
+		hcu := regressionHCU(upgradev1alpha1.PhasePreflightChecks)
+		hcu.Spec.TargetReleaseImage = regressionImage("5.0.0")
+		hc := regressionHC("4.22.25")
+		_ = unstructured.SetNestedMap(hc.Object, map[string]interface{}{
+			"provisionerConfig": map[string]interface{}{"name": "Karpenter"},
+		}, "spec", "autoNode")
+		c := &regressionClient{objects: []client.Object{hcu, hc}}
+		got := reconcileRegression(t, c)
+		if got.Status.Phase != upgradev1alpha1.PhaseBlocked || !strings.Contains(got.Status.Message, "spec.autoNode (Karpenter) is unsupported") {
+			t.Fatalf("expected Blocked on AutoNode, got phase=%s msg=%q", got.Status.Phase, got.Status.Message)
+		}
+	})
+
+	t.Run("Installation stage and ManagementClusterResourcePressure surface in status", func(t *testing.T) {
+		// 1. Installing stage progression + pressure
+		hcu := regressionHCU(upgradev1alpha1.PhaseInstalling)
+		hc := regressionHC("4.22.25")
+		unstructured.RemoveNestedField(hc.Object, "status", "version", "history")
+		_ = unstructured.SetNestedField(hc.Object, "ControlPlaneProvisioning", "status", "installation", "stage")
+		_ = unstructured.SetNestedSlice(hc.Object, []interface{}{
+			map[string]interface{}{
+				"type":    "ManagementClusterResourcePressure",
+				"status":  "True",
+				"reason":  "PodSchedulingFailed",
+				"message": "2 components with scheduling failures (etcd, kube-apiserver): Insufficient cpu, Insufficient memory",
+			},
+		}, "status", "conditions")
+		cInstall := &regressionClient{objects: []client.Object{hcu, hc}}
+		gotInstall := reconcileRegression(t, cInstall)
+		if gotInstall.Status.Phase != upgradev1alpha1.PhaseInstalling ||
+			!strings.Contains(gotInstall.Status.Message, "stage: ControlPlaneProvisioning") ||
+			!strings.Contains(gotInstall.Status.Message, "Insufficient cpu") {
+			t.Fatalf("unexpected PhaseInstalling status: phase=%s msg=%q", gotInstall.Status.Phase, gotInstall.Status.Message)
+		}
+
+		// 2. VerifyingControlPlane surfaces ManagementClusterResourcePressure without flipping to PhaseBlocked
+		hcuVerify := regressionHCU(upgradev1alpha1.PhaseVerifyingControlPlane)
+		hcuVerify.Spec.TargetReleaseImage = regressionImage("5.0.0")
+		hcuVerify.Status.ControlPlaneStatus.TargetReleaseImage = hcuVerify.Spec.TargetReleaseImage
+		hcVerify := regressionHC("4.22.25")
+		_ = unstructured.SetNestedField(hcVerify.Object, hcuVerify.Spec.TargetReleaseImage, "spec", "release", "image")
+		conds, _, _ := unstructured.NestedSlice(hcVerify.Object, "status", "conditions")
+		conds = append(conds, map[string]interface{}{
+			"type":    "ManagementClusterResourcePressure",
+			"status":  "True",
+			"reason":  "PodSchedulingFailed",
+			"message": "1 component with scheduling failures (etcd): Insufficient memory",
+		})
+		_ = unstructured.SetNestedSlice(hcVerify.Object, conds, "status", "conditions")
+		cpcRolling := readyStepCPC("4.22.25")
+		cVerify := &regressionClient{objects: []client.Object{hcuVerify, hcVerify, readyHCP(hcVerify), cpcRolling}}
+		gotVerify := reconcileRegression(t, cVerify)
+		if gotVerify.Status.Phase != upgradev1alpha1.PhaseVerifyingControlPlane {
+			t.Fatalf("ManagementClusterResourcePressure must keep VerifyingControlPlane progressing, got %s (%s)", gotVerify.Status.Phase, gotVerify.Status.Message)
+		}
+		if !strings.Contains(gotVerify.Status.Message, "Management cluster resource pressure: 1 component with scheduling failures (etcd): Insufficient memory") {
+			t.Fatalf("missing resource pressure in status.message: %q", gotVerify.Status.Message)
+		}
+		if len(gotVerify.Status.ControlPlaneStatus.Blockers) == 0 || !strings.HasPrefix(gotVerify.Status.ControlPlaneStatus.Blockers[0], "Management cluster resource pressure:") {
+			t.Fatalf("expected resource pressure at head of ControlPlaneStatus.Blockers, got: %v", gotVerify.Status.ControlPlaneStatus.Blockers)
+		}
+	})
+}

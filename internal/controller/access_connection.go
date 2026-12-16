@@ -183,6 +183,9 @@ func (p *GuestAccessProvider) source(ctx context.Context, key client.ObjectKey) 
 	if err := upgradev1alpha1.RejectControlPlaneReleaseOverride(hc); err != nil {
 		return nil, &guest.Failure{State: guest.IdentityMismatch, Reason: "UnsupportedManagementOverride"}
 	}
+	if err := upgradev1alpha1.RejectAutoNode(hc); err != nil {
+		return nil, &guest.Failure{State: guest.IdentityMismatch, Reason: "UnsupportedAutoNode"}
+	}
 	paused, _, err := checkPausedState(hcu.Spec.PausedUntil, p.now())
 	if err != nil {
 		paused = true
@@ -295,6 +298,9 @@ func (p *GuestAccessProvider) buildTarget(ctx context.Context, key client.Object
 	management, found, managementErr := unstructured.NestedString(hcp.Object, "spec", "controlPlaneReleaseImage")
 	if managementErr != nil || (found && !samePayload(management, release)) {
 		return guest.Target{}, nil, &guest.Failure{State: guest.IdentityMismatch, Reason: "UnsupportedManagementOverride"}
+	}
+	if err := upgradev1alpha1.RejectAutoNode(hcp); err != nil {
+		return guest.Target{}, nil, &guest.Failure{State: guest.IdentityMismatch, Reason: "UnsupportedAutoNode"}
 	}
 	endpoint, revision, err := p.endpoint(ctx, s)
 	if err != nil {

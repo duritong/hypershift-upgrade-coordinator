@@ -414,7 +414,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 
 	// Admission may have been bypassed, and the cluster may have changed since
 	// admission. Recheck the remaining path before any resource mutations.
-	if err := upgradev1alpha1.RejectControlPlaneReleaseOverride(uHC); err != nil {
+	if err := rejectUnsupportedClusterModes(uHC); err != nil {
 		markUpgradeBlocked(hcu)
 		hcu.Status.Message = err.Error()
 		clearStalePreActuationQuiescenceBlockers(hcu, r.now())
@@ -576,7 +576,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 
 		if isInstalling {
 			hcu.Status.Phase = upgradev1alpha1.PhaseInstalling
-			hcu.Status.Message = "HostedCluster is currently in initial installation. Waiting for completion."
+			hcu.Status.Message = installingStatusMessage(uHC)
 			break
 		}
 
@@ -682,6 +682,8 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 		if !isInstalling {
 			hcu.Status.Phase = upgradev1alpha1.PhasePreflightChecks
 			hcu.Status.Message = "HostedCluster installation complete. Running preflight checks."
+		} else {
+			hcu.Status.Message = installingStatusMessage(uHC)
 		}
 
 	case upgradev1alpha1.PhasePendingSchedule:
@@ -713,7 +715,7 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 	case upgradev1alpha1.PhaseUpgradingControlPlane:
 		if !hasCompletedVersionHistory(uHC) {
 			hcu.Status.Phase = upgradev1alpha1.PhaseInstalling
-			hcu.Status.Message = "HostedCluster is currently in initial installation. Waiting for completion."
+			hcu.Status.Message = installingStatusMessage(uHC)
 			break
 		}
 
@@ -911,13 +913,17 @@ func (r *HostedClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl
 		}
 		if isInstalling {
 			hcu.Status.Phase = upgradev1alpha1.PhaseInstalling
-			hcu.Status.Message = "HostedCluster is currently in initial installation. Waiting for completion."
+			hcu.Status.Message = installingStatusMessage(uHC)
 			break
 		}
 
 		// 2. Check ControlPlaneComponent readiness on expectedVer before steady-state completion proof
 		if hcu.Status.ControlPlaneStatus.TotalComponents == 0 || hcu.Status.ControlPlaneStatus.UpgradedComponents < hcu.Status.ControlPlaneStatus.TotalComponents {
-			hcu.Status.Message = fmt.Sprintf("Waiting for Control Plane components to complete rollout to %s (%d/%d ready).", expectedVer, hcu.Status.ControlPlaneStatus.UpgradedComponents, hcu.Status.ControlPlaneStatus.TotalComponents)
+			msg := fmt.Sprintf("Waiting for Control Plane components to complete rollout to %s (%d/%d ready).", expectedVer, hcu.Status.ControlPlaneStatus.UpgradedComponents, hcu.Status.ControlPlaneStatus.TotalComponents)
+			if pressure := extractManagementClusterResourcePressure(uHC); pressure != "" {
+				msg += " Management cluster resource pressure: " + pressure
+			}
+			hcu.Status.Message = msg
 			stateRequeueAfter = 10 * time.Second
 			break
 		}
@@ -2575,10 +2581,58 @@ func (r *HostedClusterUpgradeReconciler) aggregateControlPlaneStatus(ctx context
 		}
 	}
 
+	if pressure := extractManagementClusterResourcePressure(uHC); pressure != "" {
+		blockers = append([]string{"Management cluster resource pressure: " + pressure}, blockers...)
+	}
+
 	hcu.Status.ControlPlaneStatus.Components = components
 	hcu.Status.ControlPlaneStatus.TotalComponents = int32(len(components))
 	hcu.Status.ControlPlaneStatus.UpgradedComponents = upgradedCount
 	hcu.Status.ControlPlaneStatus.Blockers = blockers
-
 	return nil
+}
+
+func rejectUnsupportedClusterModes(uHC *unstructured.Unstructured) error {
+	if err := upgradev1alpha1.RejectControlPlaneReleaseOverride(uHC); err != nil {
+		return err
+	}
+	return upgradev1alpha1.RejectAutoNode(uHC)
+}
+
+func extractManagementClusterResourcePressure(uHC *unstructured.Unstructured) string {
+	if uHC == nil {
+		return ""
+	}
+	conds, found, _ := unstructured.NestedSlice(uHC.Object, "status", "conditions")
+	if !found {
+		return ""
+	}
+	for _, item := range conds {
+		c, ok := item.(map[string]interface{})
+		if !ok || c["type"] != "ManagementClusterResourcePressure" || c["status"] != "True" {
+			continue
+		}
+		msg, _ := c["message"].(string)
+		if strings.TrimSpace(msg) == "" {
+			msg, _ = c["reason"].(string)
+		}
+		return sanitizeDrainText(msg, 256)
+	}
+	return ""
+}
+
+func installingStatusMessage(uHC *unstructured.Unstructured) string {
+	base := "HostedCluster is currently in initial installation. Waiting for completion."
+	if uHC == nil {
+		return base
+	}
+	stage, _, _ := unstructured.NestedString(uHC.Object, "status", "installation", "stage")
+	stage = sanitizeDrainText(strings.TrimSpace(stage), 64)
+	if stage != "" {
+		base = fmt.Sprintf("HostedCluster is currently in initial installation (stage: %s). Waiting for completion.", stage)
+	}
+	if pressure := extractManagementClusterResourcePressure(uHC); pressure != "" {
+		base += " Management cluster resource pressure: " + pressure
+	}
+	return base
 }

@@ -113,11 +113,42 @@ func GetHostedClusterCurrentRelease(uHC *unstructured.Unstructured) (string, str
 	return specImg, specVer
 }
 
-// ValidateUpgradePath validates release images and same-major, at-most-one-minor
-// forward hops. currentRelease may be a version or pullspec; intermediatePullspec
-// may be empty. allowTargetEqualCurrent permits target equality when recovering an
-// upgrade whose control plane reached target. Admission (allowTargetEqualCurrent=false)
-// allows target equality only when the target pullspec has the identical immutable payload digest.
+// OCP5MinorOffset maps OCP 5.x minors onto the continuous 4.x minor timeline.
+// Upstream HyperShift dual-versions OCP 5.0 with OCP 4.23 (both Kubernetes 1.36),
+// so 5.x corresponds to normalized minor 23 + x (5.0 -> 23, 5.1 -> 24, 5.2 -> 25).
+const OCP5MinorOffset = 23
+
+// GetNormalizedOCPMinor parses a version or pullspec string and returns its
+// continuous minor index across the supported OCP 4.x / 5.x release series
+// (4.y -> y for 0 <= y <= 23, 5.x -> 23 + x for x >= 0).
+func GetNormalizedOCPMinor(versionInput string) (int, error) {
+	major, minor, err := GetMajorMinor(versionInput)
+	if err != nil {
+		return 0, err
+	}
+	if minor < 0 {
+		return 0, fmt.Errorf("invalid negative minor version: %d", minor)
+	}
+	switch major {
+	case 4:
+		if minor > OCP5MinorOffset {
+			return 0, fmt.Errorf("unsupported OpenShift 4.x minor version %d.%d above the 4.23/5.0 major version bridge", major, minor)
+		}
+		return minor, nil
+	case 5:
+		return OCP5MinorOffset + minor, nil
+	default:
+		return 0, fmt.Errorf("invalid major version %d: only OpenShift 4.x and 5.x are supported", major)
+	}
+}
+
+// ValidateUpgradePath validates release images and forward upgrade hops across
+// OpenShift 4.x and 5.x (where OCP 5.0 == 4.23, allowing 4.22 -> 4.23, 4.22 -> 5.0,
+// and 4.23 -> 5.0, with at most one normalized minor hop per step).
+// currentRelease may be a version or pullspec; intermediatePullspec may be empty.
+// allowTargetEqualCurrent permits target equality when recovering an upgrade whose
+// control plane reached target. Admission (allowTargetEqualCurrent=false) allows
+// target equality only when the target pullspec has the identical immutable payload digest.
 // An intermediate at or behind current is skipped, but must still precede target.
 func ValidateUpgradePath(currentRelease, targetPullspec, intermediatePullspec string, allowTargetEqualCurrent bool) error {
 	return validateUpgradePath(currentRelease, currentRelease, targetPullspec, intermediatePullspec, allowTargetEqualCurrent)
@@ -140,8 +171,24 @@ func validateUpgradePath(currentVersion, currentImage, targetPullspec, intermedi
 		}
 	}
 
+	currNorm, err := GetNormalizedOCPMinor(currentVersion)
+	if err != nil {
+		return err
+	}
+	tgtNorm, err := GetNormalizedOCPMinor(targetVersion)
+	if err != nil {
+		return err
+	}
+	var intNorm int
+	if intermediateVersion != "" {
+		intNorm, err = GetNormalizedOCPMinor(intermediateVersion)
+		if err != nil {
+			return err
+		}
+	}
+
 	comparison := semver.Compare("v"+currentVersion, "v"+targetVersion)
-	if comparison > 0 {
+	if comparison > 0 || tgtNorm < currNorm {
 		return fmt.Errorf("invalid version progression: target version '%s' is not strictly greater than current version '%s'", targetVersion, currentVersion)
 	}
 	if comparison == 0 && !allowTargetEqualCurrent {
@@ -149,56 +196,27 @@ func validateUpgradePath(currentVersion, currentImage, targetPullspec, intermedi
 			return fmt.Errorf("invalid version progression: target version '%s' is not strictly greater than current version '%s' (equality allowed only with identical payload digest)", targetVersion, currentVersion)
 		}
 		if intermediateVersion != "" {
-			intMajor, _, err := GetMajorMinor(intermediateVersion)
-			if err != nil {
-				return err
-			}
-			currMajor, _, err := GetMajorMinor(currentVersion)
-			if err != nil {
-				return err
-			}
-			if currMajor != intMajor {
-				return fmt.Errorf("invalid major version jump: cannot upgrade across different major versions (%d -> %d)", currMajor, intMajor)
-			}
-			if !IsUpstreamGreater(intermediateVersion, targetVersion) {
+			if !IsUpstreamGreater(intermediateVersion, targetVersion) || intNorm > tgtNorm {
 				return fmt.Errorf("invalid version progression: target version '%s' is not strictly greater than intermediate version '%s'", targetVersion, intermediateVersion)
 			}
 		}
 		return nil
 	}
-	currMajor, currMinor, err := GetMajorMinor(currentVersion)
-	if err != nil {
-		return err
-	}
-	tgtMajor, tgtMinor, err := GetMajorMinor(targetVersion)
-	if err != nil {
-		return err
-	}
-	if currMajor != tgtMajor {
-		return fmt.Errorf("invalid major version jump: cannot upgrade across different major versions (%d -> %d)", currMajor, tgtMajor)
-	}
 	if intermediateVersion != "" {
-		intMajor, intMinor, err := GetMajorMinor(intermediateVersion)
-		if err != nil {
-			return err
-		}
-		if currMajor != intMajor {
-			return fmt.Errorf("invalid major version jump: cannot upgrade across different major versions (%d -> %d)", currMajor, intMajor)
-		}
-		if !IsUpstreamGreater(intermediateVersion, targetVersion) {
+		if !IsUpstreamGreater(intermediateVersion, targetVersion) || intNorm > tgtNorm {
 			return fmt.Errorf("invalid version progression: target version '%s' is not strictly greater than intermediate version '%s'", targetVersion, intermediateVersion)
 		}
 		if IsUpstreamGreater(currentVersion, intermediateVersion) {
-			if intMinor-currMinor > 1 {
+			if intNorm-currNorm > 1 {
 				return fmt.Errorf("invalid minor version jump: intermediate version '%s' is more than 1 minor version ahead of current version '%s'", intermediateVersion, currentVersion)
 			}
-			if tgtMinor-intMinor > 1 {
+			if tgtNorm-intNorm > 1 {
 				return fmt.Errorf("invalid minor version jump: target version '%s' is more than 1 minor version ahead of intermediate version '%s'", targetVersion, intermediateVersion)
 			}
 			return nil
 		}
 	}
-	if tgtMinor-currMinor > 1 {
+	if tgtNorm-currNorm > 1 {
 		return fmt.Errorf("unsupported direct multi-minor jump: target version '%s' is more than 1 minor version ahead of current version '%s'", targetVersion, currentVersion)
 	}
 	return nil

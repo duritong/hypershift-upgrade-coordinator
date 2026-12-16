@@ -594,7 +594,7 @@ func (r *HostedClusterUpgradeReconciler) workerLockSourceFence(ctx context.Conte
 	if current.GetUID() == "" || current.GetUID() != hc.GetUID() || current.GetGeneration() < 1 || current.GetGeneration() != hc.GetGeneration() || !current.GetDeletionTimestamp().IsZero() || !reflect.DeepEqual(current.Object["spec"], hc.Object["spec"]) {
 		return accessFailure("WorkerLockSourceChanged")
 	}
-	if err := upgradev1alpha1.RejectControlPlaneReleaseOverride(current); err != nil {
+	if err := rejectUnsupportedClusterModes(current); err != nil {
 		return accessFailure("WorkerLockSourceChanged")
 	}
 	return nil

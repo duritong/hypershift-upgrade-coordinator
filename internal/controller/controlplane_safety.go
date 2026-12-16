@@ -80,23 +80,29 @@ func (r *HostedClusterUpgradeReconciler) validateControlPlaneWorkerSkew(ctx cont
 		version, _, _ := unstructured.NestedString(np.Object, "status", "version")
 		versions := []string{version}
 		buckets, found, err := unstructured.NestedSlice(np.Object, "status", "nodesInfo", "nodeVersions")
-		if err != nil || !found || len(buckets) == 0 {
-			return fmt.Errorf("NodePool %q is missing actual node version buckets; cannot prove planned CP skew", np.GetName())
+		if err != nil {
+			return fmt.Errorf("NodePool %q has invalid status.nodesInfo.nodeVersions: %w", np.GetName(), err)
 		}
-		for _, item := range buckets {
-			bucket, _ := item.(map[string]interface{})
-			version, _ := bucket["ocpVersion"].(string)
-			versions = append(versions, version)
+		if !found || len(buckets) == 0 {
+			if !r.isZeroScaledNodePool(ctx, &np, hcu.Name) {
+				return fmt.Errorf("NodePool %q is missing actual node version buckets; cannot prove planned CP skew", np.GetName())
+			}
+		} else {
+			for _, item := range buckets {
+				bucket, _ := item.(map[string]interface{})
+				version, _ := bucket["ocpVersion"].(string)
+				versions = append(versions, version)
+			}
 		}
 		for _, worker := range versions {
-			major, minor, err := upgradev1alpha1.GetMajorMinor(worker)
+			workerNorm, err := upgradev1alpha1.GetNormalizedOCPMinor(worker)
 			if _, versionErr := upgradev1alpha1.ExtractVersion(worker); err != nil || versionErr != nil {
 				return fmt.Errorf("NodePool %q has missing or invalid actual worker version %q", np.GetName(), worker)
 			}
 			for _, cp := range path {
-				cpMajor, cpMinor, err := upgradev1alpha1.GetMajorMinor(cp)
-				if err != nil || major != cpMajor || minor > cpMinor || cpMinor-minor > 3 || upgradev1alpha1.IsUpstreamGreater(cp, worker) {
-					return fmt.Errorf("NodePool %q worker %s violates same-major n-3 skew at planned CP %s", np.GetName(), worker, cp)
+				cpNorm, err := upgradev1alpha1.GetNormalizedOCPMinor(cp)
+				if err != nil || workerNorm > cpNorm || cpNorm-workerNorm > 3 || upgradev1alpha1.IsUpstreamGreater(cp, worker) {
+					return fmt.Errorf("NodePool %q worker %s violates n-3 skew at planned CP %s", np.GetName(), worker, cp)
 				}
 			}
 		}
@@ -303,7 +309,91 @@ func plannedControlPlaneRelease(hc *unstructured.Unstructured, hcu *upgradev1alp
 	return next, nil
 }
 
-func nodePoolProvenAtOrAbove(np *unstructured.Unstructured, minVer string) bool {
+// isZeroScaledNodePool verifies that a NodePool with empty status.nodesInfo.nodeVersions
+// legitimately has zero machines. Static spec.replicas=0 pools pass when status.replicas
+// is 0 (and any existing CAPI workload also reports 0 desired/actual replicas). Scale-from-zero
+// autoscaled pools (spec.autoScaling.min=0, where CEL forbids spec.replicas) must be
+// positively proven empty via their authoritative CAPI MachineDeployment/MachineSet.
+func (r *HostedClusterUpgradeReconciler) isZeroScaledNodePool(ctx context.Context, np *unstructured.Unstructured, clusterName string) bool {
+	if np == nil {
+		return false
+	}
+	statusRep, hasStatusRep, _ := unstructured.NestedInt64(np.Object, "status", "replicas")
+	if hasStatusRep && statusRep != 0 {
+		return false
+	}
+	specRep, hasSpecRep, _ := unstructured.NestedInt64(np.Object, "spec", "replicas")
+	autoMin, hasAutoMin, _ := unstructured.NestedInt64(np.Object, "spec", "autoScaling", "min")
+	staticZero := hasSpecRep && specRep == 0
+	autoZero := !hasSpecRep && hasAutoMin && autoMin == 0
+	if !staticZero && !autoZero {
+		return false
+	}
+	if r == nil || r.Client == nil || clusterName == "" {
+		return staticZero
+	}
+	strategy, _, _ := unstructured.NestedString(np.Object, "spec", "management", "upgradeType")
+	backing := &unstructured.Unstructured{}
+	switch strategy {
+	case "Replace":
+		backing.SetGroupVersionKind(gvkMachineDeployment)
+	case "InPlace":
+		backing.SetGroupVersionKind(gvkMachineSet)
+	default:
+		return false
+	}
+	cpNS := WorkerControlPlaneNamespace(np.GetNamespace(), clusterName)
+	err := r.Get(ctx, client.ObjectKey{Namespace: cpNS, Name: np.GetName()}, backing)
+	if apierrors.IsNotFound(err) {
+		return staticZero
+	}
+	if err != nil {
+		return false
+	}
+	if backing.GetAnnotations()[workerPoolAnnotation] != client.ObjectKeyFromObject(np).String() || !backing.GetDeletionTimestamp().IsZero() {
+		return false
+	}
+	desired, hasDesired, _ := unstructured.NestedInt64(backing.Object, "spec", "replicas")
+	if !hasDesired || desired != 0 {
+		return false
+	}
+	obsGen, hasObs, _ := unstructured.NestedInt64(backing.Object, "status", "observedGeneration")
+	if !hasObs || obsGen < backing.GetGeneration() {
+		return false
+	}
+	for _, field := range []string{"replicas", "readyReplicas", "availableReplicas"} {
+		if val, found, fErr := unstructured.NestedInt64(backing.Object, "status", field); fErr != nil || (found && val != 0) {
+			return false
+		}
+	}
+	if strategy == "Replace" {
+		msList := &unstructured.UnstructuredList{}
+		msList.SetGroupVersionKind(gvkMachineSet)
+		if err := r.List(ctx, msList, client.InNamespace(cpNS)); err != nil {
+			return false
+		}
+		for i := range msList.Items {
+			ms := &msList.Items[i]
+			if ms.GetLabels()[workerDeploymentNameLabel] != backing.GetName() {
+				continue
+			}
+			if !ms.GetDeletionTimestamp().IsZero() {
+				return false
+			}
+			if cDesired, cFound, _ := unstructured.NestedInt64(ms.Object, "spec", "replicas"); !cFound || cDesired != 0 {
+				return false
+			}
+			for _, field := range []string{"replicas", "readyReplicas", "availableReplicas"} {
+				if val, found, fErr := unstructured.NestedInt64(ms.Object, "status", field); fErr != nil || (found && val != 0) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func (r *HostedClusterUpgradeReconciler) nodePoolProvenAtOrAbove(ctx context.Context, np *unstructured.Unstructured, clusterName, minVer string) bool {
 	if np == nil || minVer == "" {
 		return false
 	}
@@ -321,15 +411,12 @@ func nodePoolProvenAtOrAbove(np *unstructured.Unstructured, minVer string) bool 
 	} else if specErr != nil {
 		return false
 	}
-	specRep, hasSpecRep, _ := unstructured.NestedInt64(np.Object, "spec", "replicas")
-	statusRep, hasStatusRep, _ := unstructured.NestedInt64(np.Object, "status", "replicas")
-	zeroScaled := hasSpecRep && specRep == 0 && (!hasStatusRep || statusRep == 0)
 	buckets, found, err := unstructured.NestedSlice(np.Object, "status", "nodesInfo", "nodeVersions")
 	if err != nil {
 		return false
 	}
 	if !found || len(buckets) == 0 {
-		return zeroScaled
+		return r.isZeroScaledNodePool(ctx, np, clusterName)
 	}
 	for _, item := range buckets {
 		bucket, ok := item.(map[string]interface{})
@@ -396,15 +483,12 @@ func (r *HostedClusterUpgradeReconciler) resolveInitialVersion(ctx context.Conte
 		} else if specErr != nil {
 			return ""
 		}
-		specRep, hasSpecRep, _ := unstructured.NestedInt64(np.Object, "spec", "replicas")
-		statusRep, hasStatusRep, _ := unstructured.NestedInt64(np.Object, "status", "replicas")
-		zeroScaled := hasSpecRep && specRep == 0 && (!hasStatusRep || statusRep == 0)
 		buckets, found, err := unstructured.NestedSlice(np.Object, "status", "nodesInfo", "nodeVersions")
 		if err != nil {
 			return ""
 		}
 		if !found || len(buckets) == 0 {
-			if !zeroScaled {
+			if !r.isZeroScaledNodePool(ctx, np, hcu.Name) {
 				return ""
 			}
 			continue
@@ -469,7 +553,7 @@ func (r *HostedClusterUpgradeReconciler) upgradeUsesIntermediate(ctx context.Con
 	}
 	for i := range pools.Items {
 		cluster, _, _ := unstructured.NestedString(pools.Items[i].Object, "spec", "clusterName")
-		if cluster == hcu.Name && !nodePoolProvenAtOrAbove(&pools.Items[i], intVer) {
+		if cluster == hcu.Name && !r.nodePoolProvenAtOrAbove(ctx, &pools.Items[i], hcu.Name, intVer) {
 			return true
 		}
 	}
@@ -528,7 +612,7 @@ func (r *HostedClusterUpgradeReconciler) verifyControlPlaneProofWithOptions(ctx 
 	if hc.GetUID() == "" || hc.GetGeneration() < 1 {
 		return proof, fmt.Errorf("HostedCluster identity/generation unavailable")
 	}
-	if err := upgradev1alpha1.RejectControlPlaneReleaseOverride(hc); err != nil {
+	if err := rejectUnsupportedClusterModes(hc); err != nil {
 		return proof, err
 	}
 	if installing, err := r.checkControlPlaneRolloutHealth(hc); err != nil {
@@ -583,6 +667,9 @@ func (r *HostedClusterUpgradeReconciler) verifyControlPlaneProofWithOptions(ctx 
 	management, found, managementErr := unstructured.NestedString(hcp.Object, "spec", "controlPlaneReleaseImage")
 	if managementErr != nil || (found && !samePayload(management, image)) {
 		return proof, fmt.Errorf("HCP management release override conflicts with expected payload")
+	}
+	if err := upgradev1alpha1.RejectAutoNode(hcp); err != nil {
+		return proof, err
 	}
 	observed, _, _ := unstructured.NestedInt64(hc.Object, "status", "controlPlaneVersion", "observedGeneration")
 	freshManagement := observed >= hcp.GetGeneration()

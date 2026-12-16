@@ -324,6 +324,50 @@ func TestMinorEligibilityAndPayloadMirrors(t *testing.T) {
 	}
 }
 
+func TestOCP5VersionBridgeEligibility(t *testing.T) {
+	for _, tc := range []struct {
+		name, current, next string
+		upgradeable         configv1.ConditionStatus
+		migratorBug         bool
+		want                State
+	}{
+		{"4.22 to 5.0 ready", "4.22.25", "5.0.0", configv1.ConditionTrue, false, Ready},
+		{"4.22 to 5.0 blocked when Upgradeable=False", "4.22.25", "5.0.0", configv1.ConditionFalse, false, Unhealthy},
+		{"4.22 to 5.0 tolerates OCPBUGS-130965 migrator loop", "4.22.25", "5.0.0", configv1.ConditionFalse, true, Ready},
+		{"4.23 to 5.0 dual-version hop ready", "4.23.5", "5.0.0", configv1.ConditionTrue, false, Ready},
+		{"4.23 to 5.0 requires Upgradeable=True without 4.22 migrator exception", "4.23.5", "5.0.0", configv1.ConditionFalse, true, Unhealthy},
+		{"4.23 to 5.1 one-minor hop ready", "4.23.2", "5.1.0", configv1.ConditionTrue, false, Ready},
+		{"4.21 to 5.0 direct two-minor hop rejected", "4.21.5", "5.0.0", configv1.ConditionTrue, false, UnsupportedEvidence},
+		{"5.0 to 4.23 downgrade rejected", "5.0.0", "4.23.5", configv1.ConditionTrue, false, UnsupportedEvidence},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := healthySnapshot()
+			s.Target.Expected = release(tc.current)
+			s.Target.HCRelease = s.Target.Expected.Image
+			s.Version.Status.Desired = configv1.Release{Version: tc.current, Image: s.Target.Expected.Image}
+			s.Version.Status.History[0].Version = tc.current
+			s.Version.Status.History[0].Image = s.Target.Expected.Image
+			s.Operators[0].Status.Versions[0].Version = tc.current
+			cond := configv1.ClusterOperatorStatusCondition{
+				Type:   "Upgradeable",
+				Status: tc.upgradeable,
+			}
+			if tc.migratorBug {
+				cond.Reason = "ResourceDeletesInProgress"
+				cond.Message = `Cluster minor or major version upgrades are not allowed while resource deletions are in progress; resources=deployment "openshift-kube-storage-version-migrator/migrator"`
+			} else if tc.upgradeable == configv1.ConditionFalse {
+				cond.Reason = "AdminAckRequired"
+				cond.Message = "Kubernetes 1.36 requires admin ack"
+			}
+			s.Version.Status.Conditions = append(s.Version.Status.Conditions, cond)
+			r := Assess(s, s.Target, Policy{Purpose: SourceBaseline, NextRelease: release(tc.next)}, testNow)
+			if r.State != tc.want {
+				t.Fatalf("got %+v, want %s", r, tc.want)
+			}
+		})
+	}
+}
+
 func TestFreshnessBoundaryAndBoundedSanitizedResult(t *testing.T) {
 	s := healthySnapshot()
 	for _, age := range []time.Duration{DecisionAge, DecisionAge + time.Nanosecond} {

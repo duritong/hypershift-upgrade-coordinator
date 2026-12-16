@@ -655,8 +655,8 @@ var _ = Describe("HostedClusterUpgrade Webhook validations", func() {
 			Expect(err).NotTo(HaveOccurred())
 			defer func() { _ = k8sClient.Delete(context.Background(), hc) }()
 
-			// Major version jump (4.20.44 -> 5.0.0)
-			hcuMajor := &HostedClusterUpgrade{
+			// Direct 4.20.44 -> 5.0.0 jump is 3 normalized minors (20 -> 23) and must be rejected.
+			hcuMultiMinorBridge := &HostedClusterUpgrade{
 				ObjectMeta: metav1.ObjectMeta{Namespace: nsName, Name: clusterName},
 				Spec: HostedClusterUpgradeSpec{
 					TargetReleaseImage: "quay.io/ocp:5.0.0-x86_64@sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
@@ -664,10 +664,22 @@ var _ = Describe("HostedClusterUpgrade Webhook validations", func() {
 					ControlPlane:       ControlPlaneUpgradeSpec{},
 				},
 			}
+			err = k8sClient.Create(context.Background(), hcuMultiMinorBridge)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("unsupported direct multi-minor jump"))
+
+			// Unsupported major 6 (4.20.44 -> 6.0.0) must be rejected as an invalid major version.
+			hcuMajor := &HostedClusterUpgrade{
+				ObjectMeta: metav1.ObjectMeta{Namespace: nsName, Name: clusterName},
+				Spec: HostedClusterUpgradeSpec{
+					TargetReleaseImage: "quay.io/ocp:6.0.0-x86_64@sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+					NodePoolGroups:     []NodePoolGroupSpec{},
+					ControlPlane:       ControlPlaneUpgradeSpec{},
+				},
+			}
 			err = k8sClient.Create(context.Background(), hcuMajor)
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("cannot upgrade across different major versions"))
-
+			Expect(err.Error()).To(ContainSubstring("only OpenShift 4.x and 5.x are supported"))
 			// Invalid intermediate release image format
 			hcuBadIntermediate := &HostedClusterUpgrade{
 				ObjectMeta: metav1.ObjectMeta{Namespace: nsName, Name: clusterName},
@@ -978,6 +990,64 @@ var _ = Describe("HostedClusterUpgrade Webhook validations", func() {
 			hcuValid.Spec.NodePoolConfigs[0].Name = "np-owned"
 			Expect(k8sClient.Create(ctx, hcuValid)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, hcuValid) }()
+		})
+
+		It("should allow 4.22 -> 5.0 and 4.23 -> 5.0 upgrades while rejecting AutoNode (Karpenter) clusters", func() {
+			ctx := context.Background()
+			for _, tc := range []struct {
+				name, from, to string
+			}{
+				{"422-to-50", "4.22.25", "5.0.0"},
+				{"423-to-50", "4.23.4", "5.0.0"},
+			} {
+				clusterName := "bridge-" + tc.name
+				curImg := "quay.io/ocp:" + tc.from + "-x86_64@sha256:" + strings.Repeat("a", 64)
+				tgtImg := "quay.io/ocp:" + tc.to + "-x86_64@sha256:" + strings.Repeat("b", 64)
+				hc := createMockHostedCluster(clusterName, nsName, curImg)
+				Expect(k8sClient.Create(ctx, hc)).To(Succeed())
+				hcu := &HostedClusterUpgrade{
+					ObjectMeta: metav1.ObjectMeta{Namespace: nsName, Name: clusterName},
+					Spec:       HostedClusterUpgradeSpec{TargetReleaseImage: tgtImg},
+				}
+				Expect(k8sClient.Create(ctx, hcu)).To(Succeed())
+				_ = k8sClient.Delete(ctx, hcu)
+				_ = k8sClient.Delete(ctx, hc)
+			}
+
+			// HostedCluster with spec.autoNode (Karpenter) must be rejected on Create and schedule-only Update.
+			autoCluster := "autonode-cluster"
+			curImg := "quay.io/ocp:4.22.25-x86_64@sha256:" + strings.Repeat("a", 64)
+			tgtImg := "quay.io/ocp:5.0.0-x86_64@sha256:" + strings.Repeat("b", 64)
+			hcAuto := createMockHostedCluster(autoCluster, nsName, curImg)
+			Expect(k8sClient.Create(ctx, hcAuto)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, hcAuto) }()
+
+			hcuAuto := &HostedClusterUpgrade{
+				ObjectMeta: metav1.ObjectMeta{Namespace: nsName, Name: autoCluster},
+				Spec:       HostedClusterUpgradeSpec{TargetReleaseImage: tgtImg},
+			}
+			Expect(k8sClient.Create(ctx, hcuAuto)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, hcuAuto) }()
+
+			// Enable spec.autoNode on HostedCluster, then attempt a schedule-only HCU Update and fresh Create check.
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(hcAuto), hcAuto)).To(Succeed())
+			_ = unstructured.SetNestedMap(hcAuto.Object, map[string]interface{}{
+				"provisionerConfig": map[string]interface{}{
+					"name": "Karpenter",
+					"karpenter": map[string]interface{}{
+						"platform": "AWS",
+						"aws":      map[string]interface{}{"roleARN": "arn:aws:iam::123456789012:role/karpenter"},
+					},
+				},
+			}, "spec", "autoNode")
+			Expect(k8sClient.Update(ctx, hcAuto)).To(Succeed())
+
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(hcuAuto), hcuAuto)).To(Succeed())
+			paused := "true"
+			hcuAuto.Spec.PausedUntil = &paused
+			err := k8sClient.Update(ctx, hcuAuto)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.autoNode (Karpenter) is unsupported"))
 		})
 	})
 })
