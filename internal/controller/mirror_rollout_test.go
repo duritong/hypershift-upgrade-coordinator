@@ -452,3 +452,260 @@ func TestMidflightMirrorEditWaitsForManagementCPSettlementAndAdoption(t *testing
 		t.Fatal("mirrors not applied after management CP settled")
 	}
 }
+
+// convertFlowPoolToHyperShift422 strips HyperShift 4.24+ rollout annotations and
+// populates HyperShift 4.20-4.23 annotations (nodePoolCurrentConfig + nodePoolCurrentConfigVersion).
+func convertFlowPoolToHyperShift422(f *upgradeFlow, name, cfgNoVer, cfgFull string, replicas int64) {
+	np := f.object("NodePool", name)
+	ann := np.GetAnnotations()
+	if ann == nil {
+		ann = map[string]string{}
+	}
+	delete(ann, workerCurrentRolloutConfig)
+	delete(ann, workerInProgressRolloutConfig)
+	ann[workerCurrentConfigNoVersion] = cfgNoVer
+	ann[workerCurrentConfig] = cfgFull
+	np.SetAnnotations(ann)
+	version, _, _ := unstructured.NestedString(np.Object, "status", "version")
+	_ = unstructured.SetNestedField(np.Object, replicas, "spec", "replicas")
+	_ = unstructured.SetNestedField(np.Object, replicas, "status", "replicas")
+	_ = unstructured.SetNestedSlice(np.Object, []interface{}{
+		map[string]interface{}{"ocpVersion": version, "readyNodeCount": replicas, "unreadyNodeCount": int64(0)},
+	}, "status", "nodesInfo", "nodeVersions")
+	f.publish(np)
+
+	strategy, _, _ := unstructured.NestedString(np.Object, "spec", "management", "upgradeType")
+	backing := &unstructured.Unstructured{}
+	backing.SetGroupVersionKind(gvkMachineDeployment)
+	if strategy == "InPlace" {
+		backing.SetGroupVersionKind(gvkMachineSet)
+	}
+	f.get(backing, "clusters-example", name)
+	bAnn := backing.GetAnnotations()
+	delete(bAnn, workerTargetRolloutConfig)
+	if strategy == "InPlace" {
+		bAnn[workerCurrentConfig] = cfgFull
+		bAnn[workerTargetConfig] = cfgFull
+		delete(bAnn, workerInPlaceUpgradeTrue)
+		delete(bAnn, workerInPlaceUpgradeFalse)
+	}
+	backing.SetAnnotations(bAnn)
+	_ = unstructured.SetNestedField(backing.Object, replicas, "spec", "replicas")
+	_ = unstructured.SetNestedField(backing.Object, "user-data-"+name+"-"+cfgFull, "spec", "template", "spec", "bootstrap", "dataSecretName")
+	for _, field := range []string{"replicas", "updatedReplicas", "readyReplicas", "availableReplicas"} {
+		_ = unstructured.SetNestedField(backing.Object, replicas, "status", field)
+	}
+	if strategy == "Replace" {
+		rev := bAnn[workerDeploymentRevision]
+		if rev == "" {
+			rev = "1"
+			bAnn[workerDeploymentRevision] = rev
+			backing.SetAnnotations(bAnn)
+		}
+		f.advanceReplaceChildMachineSets(backing)
+	}
+	f.publish(backing)
+}
+
+func completeLegacy422ConfigWorker(f *upgradeFlow, name, cfgNoVer, cfgFull string, replicas int64) {
+	convertFlowPoolToHyperShift422(f, name, cfgNoVer, cfgFull, replicas)
+	np := f.object("NodePool", name)
+	np.SetGeneration(np.GetGeneration() + 1)
+	conditions := []interface{}{}
+	for typ, status := range map[string]string{"Ready": "True", "UpdatingVersion": "False", "UpdatingConfig": "False"} {
+		conditions = append(conditions, map[string]interface{}{
+			"type": typ, "status": status, "observedGeneration": np.GetGeneration(),
+			"reason": "AsExpected", "lastTransitionTime": "2026-01-01T00:00:00Z",
+		})
+	}
+	_ = unstructured.SetNestedSlice(np.Object, conditions, "status", "conditions")
+	f.publish(np)
+}
+
+func TestLegacyHyperShiftMirrorAndConfigRolloutWithHeldScaleUp(t *testing.T) {
+	for _, strategy := range []string{"InPlace", "Replace"} {
+		t.Run(strategy, func(t *testing.T) {
+			f := newUpgradeFlow(t, false, strategy, 2, 1)
+			mc := testMutableConfigMap("np-mc-chrony", "clusters", "config", validKubeletPayload("chrony-v1", "200Mi"))
+			createCM(f, mc)
+
+			for i, grp := range []string{"az1", "az2"} {
+				name := fmt.Sprintf("pool-%d", i)
+				np := f.object("NodePool", name)
+				np.SetLabels(map[string]string{"upgrade.huc.0xshift.dev/group": grp})
+				f.publish(np)
+				completeLegacy422ConfigWorker(f, name, "cfg-v1", "full-v1", 2)
+			}
+
+			refs := []corev1.LocalObjectReference{{Name: mc.Name}}
+			hcu := f.hcu()
+			hcu.Spec.TargetReleaseImage = regressionImage("4.20.0")
+			hcu.Spec.NodePoolGroups = []upgradev1alpha1.NodePoolGroupSpec{
+				{Name: "az1", Config: &refs},
+				{Name: "az2", Config: &refs},
+			}
+			f.publish(hcu)
+			f.until(upgradev1alpha1.PhaseUpgradingNodePools)
+			f.step()
+			completeLegacy422ConfigWorker(f, "pool-0", "cfg-v1", "full-v1", 2)
+			f.step()
+			completeLegacy422ConfigWorker(f, "pool-1", "cfg-v1", "full-v1", 2)
+			f.until(upgradev1alpha1.PhaseCompleted)
+
+			// Now cluster is Completed/in-sync on HyperShift 4.22 (no nodePoolCurrentRolloutConfig).
+			// Apply all three changes together:
+			// 1) MachineConfig update, 2) IDMS mirror update, 3) scale pool-0 (az1) from 2 -> 3 replicas while locked.
+			mc.Data["config"] = validKubeletPayload("chrony-v2", "350Mi")
+			f.publish(mc)
+			hcu = f.hcu()
+			hcu.Spec.ControlPlane.ImageContentSources = &[]upgradev1alpha1.ImageContentSource{{
+				Source: "quay.io/openshift-release-dev/ocp-release", Mirrors: []string{"mirror.example.com/ocp-release"},
+			}}
+			f.publish(hcu)
+			f.step() // re-enters Idle -> PreflightChecks
+			f.step() // PreflightChecks locks pool-0 and pool-1 -> PendingSchedule
+
+			// Simulate ArgoCD scaling pool-0 spec.replicas 2 -> 3 while HUC holds pausedUntil="true"
+			// (and HyperShift's pre-pause signalConditions refreshes AllMachinesReady/AllNodesHealthy/Updating* on the new generation).
+			np0 := f.object("NodePool", "pool-0")
+			if np0.GetAnnotations()[workerLockOwner] == "" {
+				t.Fatal("expected pool-0 to be locked in PreflightChecks")
+			}
+			if got := np0.GetAnnotations()[workerLockRolloutConfig]; got != legacyMirrorBaselinePrefix+"cfg-v1" {
+				t.Fatalf("workerLockRolloutConfig = %q, want %q", got, legacyMirrorBaselinePrefix+"cfg-v1")
+			}
+			_ = unstructured.SetNestedField(np0.Object, int64(3), "spec", "replicas")
+			np0.SetGeneration(np0.GetGeneration() + 1)
+			conds, _, _ := unstructured.NestedSlice(np0.Object, "status", "conditions")
+			for _, item := range conds {
+				c := item.(map[string]interface{})
+				if c["type"] == "UpdatingVersion" || c["type"] == "UpdatingConfig" {
+					c["observedGeneration"] = np0.GetGeneration()
+				}
+			}
+			for _, typ := range []string{"AllMachinesReady", "AllNodesHealthy"} {
+				conds = append(conds, map[string]interface{}{
+					"type": typ, "status": "True", "observedGeneration": np0.GetGeneration(), "reason": "AsExpected",
+				})
+			}
+			_ = unstructured.SetNestedSlice(np0.Object, conds, "status", "conditions")
+			f.publish(np0)
+
+			// Must advance UpgradingControlPlane -> VerifyingControlPlane without "has no rollout baseline" error!
+			f.until(upgradev1alpha1.PhaseVerifyingControlPlane)
+			for _, st := range f.hcu().Status.NodePoolStatuses {
+				if st.BaselineRolloutConfig != legacyMirrorBaselinePrefix+"cfg-v1" || !st.ConfigRollout {
+					t.Fatalf("unexpected 4.22 baseline status: %+v", st)
+				}
+			}
+			createCM(f, renderedMirrorsConfigMap(*hcu.Spec.ControlPlane.ImageContentSources))
+			f.until(upgradev1alpha1.PhaseUpgradingNodePools)
+			f.step() // unlocks pool-0 (az1) and applies new snapshot config; pool-1 (az2) stays locked!
+
+			if f.object("NodePool", "pool-0").GetAnnotations()[workerLockOwner] != "" {
+				t.Fatal("pool-0 should be unlocked to add waiting Agent node and roll out config")
+			}
+			if f.object("NodePool", "pool-1").GetAnnotations()[workerLockOwner] == "" {
+				t.Fatal("pool-1 must remain locked while pool-0 upgrades")
+			}
+
+			// Simulate InPlace/Replace scaling CAPI 2 -> 3 and reporting 1/3 updated on 4.22 annotations.
+			if strategy == "InPlace" {
+				ms0 := &unstructured.Unstructured{}
+				ms0.SetGroupVersionKind(gvkMachineSet)
+				f.get(ms0, "clusters-example", "pool-0")
+				_ = unstructured.SetNestedField(ms0.Object, int64(3), "spec", "replicas")
+				for _, field := range []string{"replicas", "readyReplicas", "availableReplicas"} {
+					_ = unstructured.SetNestedField(ms0.Object, int64(3), "status", field)
+				}
+				_ = unstructured.SetNestedField(ms0.Object, "user-data-pool-0-full-v2", "spec", "template", "spec", "bootstrap", "dataSecretName")
+				ann := ms0.GetAnnotations()
+				ann[workerTargetConfig] = "full-v2"
+				ann[workerInPlaceUpgradeTrue] = "Nodepool update in progress. Target Config version: full-v2. Total Nodes: 3. Upgraded: 1"
+				ms0.SetAnnotations(ann)
+				f.publish(ms0)
+			} else {
+				md0 := &unstructured.Unstructured{}
+				md0.SetGroupVersionKind(gvkMachineDeployment)
+				f.get(md0, "clusters-example", "pool-0")
+				_ = unstructured.SetNestedField(md0.Object, int64(3), "spec", "replicas")
+				_ = unstructured.SetNestedField(md0.Object, "user-data-pool-0-full-v2", "spec", "template", "spec", "bootstrap", "dataSecretName")
+				f.advanceReplaceChildMachineSets(md0)
+				_ = unstructured.SetNestedField(md0.Object, int64(1), "status", "updatedReplicas")
+				f.publish(md0)
+				rev := md0.GetAnnotations()[workerDeploymentRevision]
+				child := &unstructured.Unstructured{}
+				child.SetGroupVersionKind(gvkMachineSet)
+				f.get(child, "clusters-example", "pool-0-rev-"+rev)
+				_ = unstructured.SetNestedField(child.Object, int64(1), "status", "availableReplicas")
+				f.publish(child)
+			}
+			f.step()
+			if st := f.hcu().Status.NodePoolStatuses[0]; st.Nodes.Total != 3 || st.Nodes.Updated != 1 || st.Phase != "Upgrading" {
+				t.Fatalf("expected live 1/3 4.22 %s progress, got: %+v", strategy, st)
+			}
+
+			// Complete pool-0 at 3/3 with new 4.22 config hash -> unlocks pool-1.
+			completeLegacy422ConfigWorker(f, "pool-0", "cfg-v2", "full-v2", 3)
+			f.step()
+			if f.object("NodePool", "pool-1").GetAnnotations()[workerLockOwner] != "" {
+				t.Fatal("pool-1 should unlock after pool-0 completed")
+			}
+
+			// Simulate mid-rollout HyperShift upgrade 4.22 -> 4.24 seeding nodePoolCurrentRolloutConfig on pool-1
+			// BEFORE pool-1's nodePoolCurrentConfig advances: must NOT false-complete!
+			completeLegacy422ConfigWorker(f, "pool-1", "cfg-v1", "full-v1", 2)
+			np1 := f.object("NodePool", "pool-1")
+			ann1 := np1.GetAnnotations()
+			ann1[workerCurrentRolloutConfig] = "seeded-424-rollout-hash"
+			np1.SetAnnotations(ann1)
+			f.publish(np1)
+			f.step()
+			if f.hcu().Status.Phase == upgradev1alpha1.PhaseCompleted {
+				t.Fatal("4.24 annotation seeding falsely satisfied 4.22 cfg: baseline before nodePoolCurrentConfig advanced")
+			}
+
+			completeLegacy422ConfigWorker(f, "pool-1", "cfg-v2", "full-v2", 2)
+			f.until(upgradev1alpha1.PhaseCompleted)
+
+			// Also verify mirror revert on 4.22 clears cfg:-prefixed baseline on an untouched queued group.
+			hcu = f.hcu()
+			later := metav1.NewTime(f.clock.Now().Add(time.Hour))
+			hcu.Spec.NodePoolGroups[1].StartAt = &later
+			hcu.Spec.ControlPlane.ImageContentSources = &[]upgradev1alpha1.ImageContentSource{{
+				Source: "quay.io/openshift-release-dev/ocp-release", Mirrors: []string{"mirror2.example.com/ocp-release"},
+			}}
+			f.publish(hcu)
+			f.step()
+			f.until(upgradev1alpha1.PhaseVerifyingControlPlane)
+			cmMirror := &corev1.ConfigMap{}
+			f.get(cmMirror, "clusters-example", "ignition-config-40-image-content-source")
+			rendered := renderedMirrorsConfigMap(*hcu.Spec.ControlPlane.ImageContentSources)
+			cmMirror.Data = rendered.Data
+			f.publish(cmMirror)
+			f.until(upgradev1alpha1.PhaseUpgradingNodePools)
+			f.step() // pool-0 unlocks, pool-1 stays Scheduled at cfg:cfg-v2
+			completeLegacy422ConfigWorker(f, "pool-0", "cfg-v3", "full-v3", 3)
+			f.step()
+
+			// Revert mirrors back to mirror.example.com/ocp-release (which produced cfg-v2 on pool-1).
+			hcu = f.hcu()
+			hcu.Spec.NodePoolGroups[1].StartAt = nil
+			hcu.Spec.ControlPlane.ImageContentSources = &[]upgradev1alpha1.ImageContentSource{{
+				Source: "quay.io/openshift-release-dev/ocp-release", Mirrors: []string{"mirror.example.com/ocp-release"},
+			}}
+			f.publish(hcu)
+			f.step()
+			f.until(upgradev1alpha1.PhaseVerifyingControlPlane)
+			f.get(cmMirror, "clusters-example", "ignition-config-40-image-content-source")
+			rendered = renderedMirrorsConfigMap(*hcu.Spec.ControlPlane.ImageContentSources)
+			cmMirror.Data = rendered.Data
+			f.publish(cmMirror)
+			f.until(upgradev1alpha1.PhaseUpgradingNodePools)
+			f.step()
+			completeLegacy422ConfigWorker(f, "pool-0", "cfg-v2", "full-v2", 3)
+			publishOldConfigReady(f, "pool-1")
+			f.until(upgradev1alpha1.PhaseCompleted)
+		})
+	}
+}

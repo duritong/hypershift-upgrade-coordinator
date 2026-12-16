@@ -205,7 +205,7 @@ func (r *HostedClusterUpgradeReconciler) recordMirrorRolloutBaselines(ctx contex
 	}
 	liveMirrorHash := hcImageContentSourcesDigest(uHC)
 	for _, np := range pools.Items {
-		baseline := np.GetAnnotations()[workerCurrentRolloutConfig]
+		baseline := nodePoolMirrorRolloutBaseline(&np)
 		if baseline == "" {
 			return fmt.Errorf("NodePool %q has no rollout baseline for image mirror change", np.GetName())
 		}
@@ -272,7 +272,7 @@ func clearRevertedMirrorRolloutBaselines(hcu *upgradev1alpha1.HostedClusterUpgra
 			continue
 		}
 		np := byName[status.Name]
-		if np == nil || np.GetAnnotations()[workerCurrentRolloutConfig] != status.BaselineRolloutConfig {
+		if np == nil || nodePoolCurrentMirrorRolloutHash(np, status.BaselineRolloutConfig) != status.BaselineRolloutConfig {
 			continue
 		}
 		status.BaselineRolloutConfig = ""

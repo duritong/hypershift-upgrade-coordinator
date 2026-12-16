@@ -454,8 +454,10 @@ type NodePoolUpgradeStatus struct {
 	// +optional
 	// +kubebuilder:validation:MaxItems=32
 	Drains []NodeDrainStatus `json:"drains,omitempty"`
-	// BaselineRolloutConfig records hypershift.openshift.io/nodePoolCurrentRolloutConfig
-	// prior to actuating a rollout that must produce a new RolloutHashWithoutVersion.
+	// BaselineRolloutConfig records the pre-actuation version-independent NodePool config
+	// hash (hypershift.openshift.io/nodePoolCurrentRolloutConfig, or cfg:-prefixed
+	// hypershift.openshift.io/nodePoolCurrentConfig on HyperShift 4.20-4.23) prior to
+	// actuating a rollout whose rendered config hash must advance.
 	// +optional
 	// +kubebuilder:validation:MaxLength=64
 	BaselineRolloutConfig string `json:"baselineRolloutConfig,omitempty"`

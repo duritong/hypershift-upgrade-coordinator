@@ -688,3 +688,112 @@ func TestWorkerPlanBatchesReadSourcesOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyHyperShiftConfigProgressAndBaselineWithoutRolloutAnnotations(t *testing.T) {
+	t.Run("InPlace", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			npCfgNoVer   string
+			npCfgVer     string
+			msCurrent    string
+			msTarget     string
+			bootstrapVer string
+			progress     string
+			wantComplete bool
+			wantUpdated  int32
+		}{
+			{"unpropagated at old baseline", "cfg-old", "full-old", "full-old", "full-old", "full-old", "", false, 0},
+			{"partial in-place progress", "cfg-old", "full-old", "full-old", "full-new", "full-new", "Target Config version: full-new. Total Nodes: 3. Upgraded: 2", false, 2},
+			{"stale progress target ignored", "cfg-old", "full-old", "full-old", "full-new", "full-new", "Target Config version: full-prev. Total Nodes: 3. Upgraded: 2", false, 0},
+			{"guest complete before NP hash update", "cfg-old", "full-old", "full-new", "full-new", "full-new", "Target Config version: full-new. Total Nodes: 3. Upgraded: 1", false, 3},
+			{"completed after nodePoolCurrentConfig advances", "cfg-new", "full-new", "full-new", "full-new", "full-new", "", true, 3},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				hcu := regressionHCU(upgradev1alpha1.PhaseUpgradingNodePools)
+				np := regressionNP("workers", "")
+				np.SetGeneration(1)
+				ms := readyWorkerFixture(np, hcu.Spec.TargetReleaseImage)
+				ms.SetGroupVersionKind(gvkMachineSet)
+				_ = unstructured.SetNestedField(np.Object, "InPlace", "spec", "management", "upgradeType")
+				setConfigTestPopulation(np, ms, 3)
+				setTestAnnotation(np, workerCurrentConfigNoVersion, tc.npCfgNoVer)
+				setTestAnnotation(np, workerCurrentConfig, tc.npCfgVer)
+				setTestAnnotation(ms, workerCurrentConfig, tc.msCurrent)
+				setTestAnnotation(ms, workerTargetConfig, tc.msTarget)
+				if tc.progress != "" {
+					setTestAnnotation(ms, workerInPlaceUpgradeTrue, "Nodepool update in progress. "+tc.progress)
+				}
+				_ = unstructured.SetNestedField(ms.Object, "user-data-workers-"+tc.bootstrapVer, "spec", "template", "spec", "bootstrap", "dataSecretName")
+				hcu.Status.NodePoolStatuses = []upgradev1alpha1.NodePoolUpgradeStatus{{
+					Name:                  np.GetName(),
+					ConfigRollout:         true,
+					BaselineRolloutConfig: legacyMirrorBaselinePrefix + "cfg-old",
+				}}
+				r := configAssessmentReconciler(t, np, ms)
+				digests, digestErr := r.specPlanDigests(context.Background(), hcu)
+				a, err := r.assessWorkerForPlan(context.Background(), hcu, np, digests, digestErr)
+				if err != nil || a.complete != tc.wantComplete || a.updated != tc.wantUpdated || a.total != 3 {
+					t.Fatalf("assessment=%+v err=%v, want complete=%t updated=%d total=3", a, err, tc.wantComplete, tc.wantUpdated)
+				}
+				if tc.name == "unpropagated at old baseline" && a.reason != "Waiting for a new NodePool rollout configuration hash" {
+					t.Fatalf("reason=%q, want mirror hash wait", a.reason)
+				}
+			})
+		}
+	})
+
+	t.Run("Replace", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			propagated   bool
+			completed    bool
+			wantComplete bool
+			wantUpdated  int32
+		}{
+			{"unpropagated", false, false, false, 0},
+			{"partial child MachineSet progress", true, false, false, 1},
+			{"completed", true, true, true, 3},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				hcu := regressionHCU(upgradev1alpha1.PhaseUpgradingNodePools)
+				np := regressionNP("workers", "")
+				np.SetGeneration(1)
+				md := readyWorkerFixture(np, hcu.Spec.TargetReleaseImage)
+				setConfigTestPopulation(np, md, 3)
+				setTestAnnotation(np, workerCurrentConfigNoVersion, "cfg-old")
+				setTestAnnotation(np, workerCurrentConfig, "full-old")
+				objects := []client.Object{np, md}
+				if !tc.propagated {
+					setTestAnnotation(md, workerDeploymentRevision, "1")
+					_ = unstructured.SetNestedField(md.Object, "user-data-workers-full-old", "spec", "template", "spec", "bootstrap", "dataSecretName")
+					objects = append(objects, readyChildMachineSet(md, "1"))
+				} else if !tc.completed {
+					setTestAnnotation(md, workerDeploymentRevision, "2")
+					old := readyChildMachineSet(md, "1")
+					_ = unstructured.SetNestedField(md.Object, "user-data-workers-full-new", "spec", "template", "spec", "bootstrap", "dataSecretName")
+					current := readyChildMachineSet(md, "2")
+					_ = unstructured.SetNestedField(current.Object, int64(1), "status", "availableReplicas")
+					_ = unstructured.SetNestedField(md.Object, int64(1), "status", "updatedReplicas")
+					objects = append(objects, old, current)
+				} else {
+					setTestAnnotation(np, workerCurrentConfigNoVersion, "cfg-new")
+					setTestAnnotation(np, workerCurrentConfig, "full-new")
+					setTestAnnotation(md, workerDeploymentRevision, "2")
+					_ = unstructured.SetNestedField(md.Object, "user-data-workers-full-new", "spec", "template", "spec", "bootstrap", "dataSecretName")
+					objects = append(objects, readyChildMachineSet(md, "2"))
+				}
+				hcu.Status.NodePoolStatuses = []upgradev1alpha1.NodePoolUpgradeStatus{{
+					Name:                  np.GetName(),
+					ConfigRollout:         true,
+					BaselineRolloutConfig: legacyMirrorBaselinePrefix + "cfg-old",
+				}}
+				r := configAssessmentReconciler(t, objects...)
+				digests, digestErr := r.specPlanDigests(context.Background(), hcu)
+				a, err := r.assessWorkerForPlan(context.Background(), hcu, np, digests, digestErr)
+				if err != nil || a.complete != tc.wantComplete || a.updated != tc.wantUpdated || a.total != 3 {
+					t.Fatalf("assessment=%+v err=%v, want complete=%t updated=%d total=3", a, err, tc.wantComplete, tc.wantUpdated)
+				}
+			})
+		}
+	})
+}

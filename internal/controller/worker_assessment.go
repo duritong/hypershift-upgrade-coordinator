@@ -22,6 +22,7 @@ var gvkMachineDeployment = schema.GroupVersionKind{Group: "cluster.x-k8s.io", Ve
 var gvkMachineSet = schema.GroupVersionKind{Group: "cluster.x-k8s.io", Version: "v1beta1", Kind: "MachineSet"}
 
 const workerPoolAnnotation = "hypershift.openshift.io/nodePool"
+const workerCurrentConfigNoVersion = "hypershift.openshift.io/nodePoolCurrentConfig"
 const workerCurrentConfig = "hypershift.openshift.io/nodePoolCurrentConfigVersion"
 const workerTargetConfig = "hypershift.openshift.io/nodePoolTargetConfigVersion"
 const workerLockGeneration = "upgrade.huc.0xshift.dev/worker-lock-quiescent-generation"
@@ -34,6 +35,43 @@ const workerInPlaceUpgradeTrue = "hypershift.openshift.io/nodePoolUpgradeInProgr
 const workerDeploymentRevision = "deployment.cluster.x-k8s.io/revision"
 const workerDeploymentNameLabel = "cluster.x-k8s.io/deployment-name"
 const workerLockRolloutConfig = "upgrade.huc.0xshift.dev/worker-lock-quiescent-rollout-config"
+
+const legacyMirrorBaselinePrefix = "cfg:"
+
+// nodePoolMirrorRolloutBaseline captures a version-independent NodePool config
+// baseline. HyperShift 4.24+ sets nodePoolCurrentRolloutConfig; HyperShift 4.20-4.23
+// sets nodePoolCurrentConfig (HashWithoutVersion, which includes CPO's core ignition
+// ConfigMaps such as ImageContentSources). Prefixing the 4.20-4.23 hash keeps
+// comparisons in one hash domain even if HyperShift upgrades to 4.24+ mid-rollout.
+func nodePoolMirrorRolloutBaseline(np *unstructured.Unstructured) string {
+	if np == nil {
+		return ""
+	}
+	annotations := np.GetAnnotations()
+	if v := annotations[workerCurrentRolloutConfig]; v != "" {
+		return v
+	}
+	if v := annotations[workerCurrentConfigNoVersion]; v != "" {
+		return legacyMirrorBaselinePrefix + v
+	}
+	return ""
+}
+
+// nodePoolCurrentMirrorRolloutHash reads the live NodePool config hash in the
+// same hash domain as baseline.
+func nodePoolCurrentMirrorRolloutHash(np *unstructured.Unstructured, baseline string) string {
+	if np == nil {
+		return ""
+	}
+	annotations := np.GetAnnotations()
+	if strings.HasPrefix(baseline, legacyMirrorBaselinePrefix) {
+		if v := annotations[workerCurrentConfigNoVersion]; v != "" {
+			return legacyMirrorBaselinePrefix + v
+		}
+		return ""
+	}
+	return annotations[workerCurrentRolloutConfig]
+}
 
 // WorkerControlPlaneNamespace matches HyperShift's namespace naming, not its raw HC name.
 func WorkerControlPlaneNamespace(namespace, name string) string {
@@ -524,7 +562,7 @@ func (r *HostedClusterUpgradeReconciler) acquireWorkerLock(ctx context.Context, 
 	if a.complete {
 		annotations[workerLockGeneration] = strconv.FormatInt(np.GetGeneration(), 10)
 		annotations[workerLockConfig] = np.GetAnnotations()[workerCurrentConfig]
-		if rolloutCfg := np.GetAnnotations()[workerCurrentRolloutConfig]; rolloutCfg != "" {
+		if rolloutCfg := nodePoolMirrorRolloutBaseline(np); rolloutCfg != "" {
 			annotations[workerLockRolloutConfig] = rolloutCfg
 		}
 	}
@@ -569,6 +607,7 @@ type workerAssessment struct {
 	reason                string
 	configUpdated         int32
 	rolloutTarget         string
+	legacyConfigInFlight  bool
 }
 
 func cleanConditionDetail(msg string) string {
@@ -648,13 +687,15 @@ func (r *HostedClusterUpgradeReconciler) assessWorkerForPlan(ctx context.Context
 	if !active {
 		return a, nil
 	}
-	current := np.GetAnnotations()[workerCurrentRolloutConfig]
+	current := nodePoolCurrentMirrorRolloutHash(np, baseline)
 	inProgress := np.GetAnnotations()[workerInProgressRolloutConfig]
+	usesRolloutAnnotations := np.GetAnnotations()[workerCurrentRolloutConfig] != "" || inProgress != "" || a.rolloutTarget != ""
+	rolloutInFlight := (inProgress != "" && inProgress == a.rolloutTarget) || (!usesRolloutAnnotations && a.legacyConfigInFlight)
 	if baseline != "" {
 		a.updated = 0
 		// Current/baseline exclude the release version. In-progress/target include
 		// it, so compare only within each hash domain.
-		if (current != "" && current != baseline) || (inProgress != "" && inProgress == a.rolloutTarget) {
+		if (current != "" && current != baseline) || rolloutInFlight {
 			a.updated = a.configUpdated
 		}
 		if current == "" || current == baseline {
@@ -669,7 +710,7 @@ func (r *HostedClusterUpgradeReconciler) assessWorkerForPlan(ctx context.Context
 	}
 	if a.complete {
 		a.updated = a.total
-	} else if inProgress != "" && inProgress == a.rolloutTarget {
+	} else if rolloutInFlight {
 		a.updated = a.configUpdated
 	} else {
 		a.updated = 0
@@ -804,6 +845,10 @@ func (r *HostedClusterUpgradeReconciler) assessWorker(ctx context.Context, np *u
 			}
 		}
 		bootstrap, _, _ := unstructured.NestedString(backing.Object, "spec", "template", "spec", "bootstrap", "dataSecretName")
+		npCompletedHash := np.GetAnnotations()[workerCurrentConfig]
+		if npCompletedHash != "" && targetConfig != "" && targetConfig != npCompletedHash && bootstrap == "user-data-"+np.GetName()+"-"+targetConfig {
+			a.legacyConfigInFlight = true
+		}
 		if targetErr == nil && specImage == image && targetConfig != "" {
 			completedOnCurrentHash := version == target && currentConfig == targetConfig && targetConfig == np.GetAnnotations()[workerCurrentConfig] && bootstrap == "user-data-"+np.GetName()+"-"+targetConfig
 			if (version == target && currentConfig != targetConfig) ||
@@ -877,6 +922,12 @@ func (r *HostedClusterUpgradeReconciler) assessWorker(ctx context.Context, np *u
 						olderSet = fmt.Sprintf("Waiting for older child MachineSet %s (revision %s) to scale down to 0 replicas", ms.GetName(), rev)
 					}
 				}
+			}
+			mdBootstrap, _, _ := unstructured.NestedString(backing.Object, "spec", "template", "spec", "bootstrap", "dataSecretName")
+			npCompletedHash := np.GetAnnotations()[workerCurrentConfig]
+			bootstrapPrefix := "user-data-" + np.GetName() + "-"
+			if npCompletedHash != "" && strings.HasPrefix(mdBootstrap, bootstrapPrefix) && mdBootstrap != bootstrapPrefix+npCompletedHash {
+				a.legacyConfigInFlight = true
 			}
 			if currentMS != nil && currentMS.GetDeletionTimestamp().IsZero() {
 				bootstrap, _, _ := unstructured.NestedString(backing.Object, "spec", "template", "spec", "bootstrap", "dataSecretName")
@@ -1031,10 +1082,10 @@ func (r *HostedClusterUpgradeReconciler) assessWorker(ctx context.Context, np *u
 			a.reason = "Waiting for NodePool rollout baseline annotation to be initialized"
 			return a, nil
 		}
-		if np.GetAnnotations()[workerInProgressRolloutConfig] != "" {
-			a.reason = "Waiting for NodePool rollout in-progress annotation to clear"
-			return a, nil
-		}
+	}
+	if np.GetAnnotations()[workerInProgressRolloutConfig] != "" {
+		a.reason = "Waiting for NodePool rollout in-progress annotation to clear"
+		return a, nil
 	}
 	hash := np.GetAnnotations()[workerCurrentConfig]
 	bootstrap, _, _ := unstructured.NestedString(backing.Object, "spec", "template", "spec", "bootstrap", "dataSecretName")
